@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +37,10 @@ MAX_BYTES = 200 * 1024 * 1024
 
 
 class MirrorError(Exception):
+    pass
+
+
+class RetryableUpload(MirrorError):
     pass
 
 
@@ -154,8 +159,12 @@ class Mirror:
             with self.opener.open(request, timeout=180) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
+            if exc.code in (408, 429, 500, 502, 503, 504):
+                raise RetryableUpload(f"HTTP {exc.code}") from None
             raise MirrorError(f"Asset upload failed with HTTP {exc.code}") from None
-        except (urllib.error.URLError, ValueError) as exc:
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            raise RetryableUpload(type(exc).__name__) from None
+        except ValueError as exc:
             raise MirrorError(f"Asset upload failed: {type(exc).__name__}") from None
 
 
@@ -188,6 +197,30 @@ def release_attachments(release):
                 raise MirrorError(f"Duplicate or invalid Gitee attachment: {name}")
             result[name] = asset["browser_download_url"]
     return result
+
+
+def upload_with_retry(client, tag, release_id, name, path, digest):
+    for attempt in range(3):
+        try:
+            client.upload(release_id, name, path)
+            return
+        except RetryableUpload as err:
+            # A timed-out response does not establish that Gitee rejected the upload.
+            print(f"Upload {name} attempt {attempt + 1} interrupted ({err}); checking Gitee", flush=True)
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+            release = client.gitee_release(tag)
+            if not release or release.get("id") != release_id:
+                raise MirrorError(f"Gitee release changed while uploading {name}") from None
+            existing = release_attachments(release).get(name)
+            if existing:
+                checked = path.with_suffix(path.suffix + ".retry-check")
+                client.download(existing, checked)
+                if sha256(checked) != digest:
+                    raise MirrorError(f"Existing Gitee attachment has different bytes: {name}") from None
+                return
+            if not release.get("prerelease") or attempt == 2:
+                raise MirrorError(f"Gitee upload remained incomplete: {name} ({err})") from None
 
 
 def mirror(client, tag):
@@ -223,7 +256,8 @@ def mirror(client, tag):
             else:
                 if not destination.get("prerelease"):
                     raise MirrorError(f"Published Gitee release is missing attachment: {name}")
-                client.upload(release_id, name, paths[name])
+                print(f"Uploading {name}", flush=True)
+                upload_with_retry(client, tag, release_id, name, paths[name], assets[name][1])
         # Fresh lookup and full download check before making the release public.
         destination = client.gitee_release(tag)
         if not destination or destination.get("id") != release_id:

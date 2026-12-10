@@ -2,6 +2,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -65,6 +66,28 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(module.mirror(client, client.tag), 42)
         self.assertEqual(client.uploads, 9)
         self.assertEqual(client.promotions, 1)
+
+    def test_reconciles_upload_timeout_before_retrying(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                client = FakeClient()
+                upload = client.upload
+                attempts = []
+
+                def flaky(release_id, name, path):
+                    if name == "lynkco-update.json":
+                        attempts.append(name)
+                        if len(attempts) == 1:
+                            if accepted:
+                                upload(release_id, name, path)
+                            raise module.RetryableUpload("TimeoutError")
+                    upload(release_id, name, path)
+
+                client.upload = flaky
+                with patch.object(module.time, "sleep"):
+                    self.assertEqual(module.mirror(client, client.tag), 42)
+                self.assertEqual(len(attempts), 1 if accepted else 2)
+                self.assertEqual(client.uploads, 9)
 
     def test_existing_mismatch_is_never_clobbered(self):
         client = FakeClient()
