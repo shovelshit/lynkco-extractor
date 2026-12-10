@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Mirror one verified, stable GitHub release to a Gitee release.
+
+Only a complete, download-verified Gitee release is promoted from prerelease.
+Credentials are read from the environment and never included in diagnostics.
+"""
+
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+SOURCE = "shovelshit/lynkco-extractor"
+DEST_OWNER = "aka-ljf"
+DEST_REPO = "lynkco-extractor-releases"
+EXPECTED = frozenset({
+    "lynkco-gui-windows-amd64.exe",
+    "lynkco-gui-windows-amd64.zip",
+    "lynkco-gui-darwin-arm64.zip",
+    "lynkco-gui-darwin-amd64.zip",
+    "lynkco-update-windows-amd64.zip",
+    "lynkco-update-darwin-arm64.zip",
+    "lynkco-update-darwin-amd64.zip",
+    "lynkco-update.json",
+    "SHA256SUMS.txt",
+})
+TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+MAX_BYTES = 200 * 1024 * 1024
+
+
+class MirrorError(Exception):
+    pass
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def parse_sums(data):
+    try:
+        lines = data.decode("ascii").splitlines()
+    except UnicodeDecodeError as exc:
+        raise MirrorError("SHA256SUMS.txt is not ASCII") from exc
+    result = {}
+    for line in lines:
+        match = re.fullmatch(r"([0-9a-fA-F]{64})  ([^/\\\r\n]+)", line)
+        if not match or match[2] in result:
+            raise MirrorError("SHA256SUMS.txt contains a malformed or duplicate entry")
+        result[match[2]] = match[1].lower()
+    if set(result) != EXPECTED - {"SHA256SUMS.txt"}:
+        raise MirrorError("SHA256SUMS.txt does not list exactly the expected eight files")
+    return result
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward an authorization header to a download redirect target."""
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        new = super().redirect_request(request, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise MirrorError("Download redirected away from HTTPS")
+        new.remove_header("Authorization")
+        return new
+
+
+class Mirror:
+    def __init__(self, github_token, gitee_token):
+        self.github_token = github_token
+        self.gitee_token = gitee_token
+        self.opener = urllib.request.build_opener(SafeRedirect())
+
+    def request(self, url, *, method="GET", fields=None, token=None, accept=None):
+        headers = {"User-Agent": "lynkco-release-mirror/1", "Accept": accept or "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = None
+        if fields is not None:
+            data = urllib.parse.urlencode(fields).encode("utf-8")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        try:
+            with self.opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise MirrorError(f"{method} request failed with HTTP {exc.code}") from None
+        except (urllib.error.URLError, ValueError) as exc:
+            raise MirrorError(f"{method} request failed: {type(exc).__name__}") from None
+
+    def github_release(self, tag):
+        quoted = urllib.parse.quote(tag, safe="")
+        return self.request(f"https://api.github.com/repos/{SOURCE}/releases/tags/{quoted}", token=self.github_token,
+                            accept="application/vnd.github+json")
+
+    def gitee_url(self, suffix):
+        return f"https://gitee.com/api/v5/repos/{DEST_OWNER}/{DEST_REPO}/releases{suffix}"
+
+    def gitee_release(self, tag):
+        quoted = urllib.parse.quote(tag, safe="")
+        query = urllib.parse.urlencode({"access_token": self.gitee_token})
+        return self.request(self.gitee_url(f"/tags/{quoted}?{query}"))
+
+    def create_release(self, tag, source):
+        fields = {"access_token": self.gitee_token, "tag_name": tag, "name": source.get("name") or tag,
+                  "body": source.get("body") or f"Mirror of GitHub release {tag}",
+                  "target_commitish": "master", "prerelease": "true"}
+        return self.request(self.gitee_url(""), method="POST", fields=fields)
+
+    def promote_release(self, release_id, tag, source):
+        fields = {"access_token": self.gitee_token, "tag_name": tag, "name": source.get("name") or tag,
+                  "body": source.get("body") or f"Mirror of GitHub release {tag}", "prerelease": "false"}
+        return self.request(self.gitee_url(f"/{release_id}"), method="PATCH", fields=fields)
+
+    def download(self, url, path):
+        if urllib.parse.urlsplit(url).scheme != "https":
+            raise MirrorError("Asset download URL is not HTTPS")
+        try:
+            with self.opener.open(urllib.request.Request(url, headers={"User-Agent": "lynkco-release-mirror/1"}), timeout=180) as response:
+                with open(path, "wb") as output:
+                    count = 0
+                    while chunk := response.read(1024 * 1024):
+                        count += len(chunk)
+                        if count > MAX_BYTES:
+                            raise MirrorError("Asset exceeds size limit")
+                        output.write(chunk)
+        except urllib.error.HTTPError as exc:
+            raise MirrorError(f"Asset download failed with HTTP {exc.code}") from None
+        except urllib.error.URLError as exc:
+            raise MirrorError(f"Asset download failed: {type(exc).__name__}") from None
+
+    def upload(self, release_id, name, path):
+        boundary = "----lynkco" + uuid.uuid4().hex
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"access_token\"\r\n\r\n"
+                f"{self.gitee_token}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                f"filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+        body += Path(path).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        request = urllib.request.Request(self.gitee_url(f"/{release_id}/attach_files"), data=body, method="POST",
+                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                                                  "User-Agent": "lynkco-release-mirror/1", "Accept": "application/json"})
+        try:
+            with self.opener.open(request, timeout=180) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise MirrorError(f"Asset upload failed with HTTP {exc.code}") from None
+        except (urllib.error.URLError, ValueError) as exc:
+            raise MirrorError(f"Asset upload failed: {type(exc).__name__}") from None
+
+
+def github_assets(source):
+    assets = source.get("assets") or []
+    names = [asset.get("name") for asset in assets]
+    if len(names) != len(EXPECTED) or set(names) != EXPECTED:
+        raise MirrorError("GitHub release must contain exactly the nine expected assets")
+    result = {}
+    for asset in assets:
+        name = asset["name"]
+        expected_url = f"https://github.com/{SOURCE}/releases/download/{source['tag_name']}/{name}"
+        if asset.get("browser_download_url") != expected_url:
+            raise MirrorError(f"Unexpected GitHub download URL for {name}")
+        digest = asset.get("digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+            raise MirrorError(f"Missing GitHub SHA256 digest for {name}")
+        result[name] = (expected_url, digest[7:].lower())
+    return result
+
+
+def release_attachments(release):
+    # Gitee also includes generated source archives in assets. Only actual
+    # release attachments have one of our exact filenames.
+    result = {}
+    for asset in release.get("assets") or []:
+        name = asset.get("name")
+        if name in EXPECTED:
+            if name in result or not asset.get("browser_download_url"):
+                raise MirrorError(f"Duplicate or invalid Gitee attachment: {name}")
+            result[name] = asset["browser_download_url"]
+    return result
+
+
+def mirror(client, tag):
+    if not TAG.fullmatch(tag):
+        raise MirrorError("Only canonical stable vX.Y.Z tags are supported")
+    source = client.github_release(tag)
+    if not source or source.get("tag_name") != tag or source.get("draft") or source.get("prerelease"):
+        raise MirrorError("GitHub stable published release is unavailable")
+    assets = github_assets(source)
+    with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
+        paths = {name: Path(directory) / name for name in EXPECTED}
+        for name, (url, digest) in assets.items():
+            client.download(url, paths[name])
+            if sha256(paths[name]) != digest:
+                raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
+        sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
+        for name, digest in sums.items():
+            if sha256(paths[name]) != digest:
+                raise MirrorError(f"SHA256SUMS.txt mismatch: {name}")
+
+        destination = client.gitee_release(tag)
+        if destination is None:
+            destination = client.create_release(tag, source)
+        if not destination or destination.get("tag_name") != tag or not destination.get("id"):
+            raise MirrorError("Gitee release creation or lookup returned an invalid release")
+        release_id = destination["id"]
+        attachments = release_attachments(destination)
+        for name in sorted(EXPECTED):
+            if name in attachments:
+                client.download(attachments[name], paths[name].with_suffix(paths[name].suffix + ".gitee"))
+                if sha256(paths[name].with_suffix(paths[name].suffix + ".gitee")) != assets[name][1]:
+                    raise MirrorError(f"Existing Gitee attachment has different bytes: {name}")
+            else:
+                if not destination.get("prerelease"):
+                    raise MirrorError(f"Published Gitee release is missing attachment: {name}")
+                client.upload(release_id, name, paths[name])
+        # Fresh lookup and full download check before making the release public.
+        destination = client.gitee_release(tag)
+        if not destination or destination.get("id") != release_id:
+            raise MirrorError("Gitee release disappeared after upload")
+        attachments = release_attachments(destination)
+        if set(attachments) != EXPECTED:
+            raise MirrorError("Gitee release attachment list is incomplete")
+        for name, url in attachments.items():
+            checked = paths[name].with_suffix(paths[name].suffix + ".verified")
+            client.download(url, checked)
+            if sha256(checked) != assets[name][1]:
+                raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
+        if destination.get("prerelease"):
+            client.promote_release(release_id, tag, source)
+            final = client.gitee_release(tag)
+            if not final or final.get("prerelease") or final.get("id") != release_id:
+                raise MirrorError("Gitee release promotion was not confirmed")
+    return release_id
+
+
+def main():
+    tag = os.environ.get("RELEASE_TAG", "")
+    github_token = os.environ.get("GH_TOKEN", "")
+    gitee_token = os.environ.get("GITEE_MIRROR_TOKEN", "")
+    if not github_token or not gitee_token:
+        raise MirrorError("GH_TOKEN and GITEE_MIRROR_TOKEN are required")
+    release_id = mirror(Mirror(github_token, gitee_token), tag)
+    print(f"Verified Gitee release {tag} (id {release_id})")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except MirrorError as error:
+        print(f"Release mirror failed: {error}", file=sys.stderr)
+        sys.exit(1)
