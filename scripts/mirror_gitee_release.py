@@ -5,6 +5,7 @@ Only a complete, download-verified Gitee release is promoted from prerelease.
 Credentials are read from the environment and never included in diagnostics.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -109,6 +110,42 @@ class Mirror:
         quoted = urllib.parse.quote(tag, safe="")
         return self.request(f"https://api.github.com/repos/{SOURCE}/releases/tags/{quoted}", token=self.github_token,
                             accept="application/vnd.github+json")
+
+    def publish_stable_manifest(self, tag):
+        latest = self.request(f"https://api.github.com/repos/{SOURCE}/releases/latest",
+                              token=self.github_token, accept="application/vnd.github+json")
+        if not latest or latest.get("tag_name") != tag:
+            return
+        assets = github_assets(latest)
+        url, digest = assets["lynkco-update.json"]
+        with tempfile.TemporaryDirectory(prefix="lynkco-current-") as directory:
+            manifest = Path(directory) / "lynkco-update.json"
+            self.download(url, manifest)
+            if sha256(manifest) != digest:
+                raise MirrorError("Current manifest GitHub checksum mismatch")
+            encoded = base64.b64encode(manifest.read_bytes()).decode("ascii")
+        path = f"https://gitee.com/api/v5/repos/{DEST_OWNER}/{DEST_REPO}/contents/lynkco-update.json"
+        query = urllib.parse.urlencode({"access_token": self.gitee_token, "ref": "master"})
+        existing = self.request(f"{path}?{query}")
+        if existing and "".join(existing.get("content", "").split()) == encoded:
+            return
+        fields = {"access_token": self.gitee_token, "branch": "master", "content": encoded,
+                  "message": f"Publish signed update manifest for {tag}"}
+        if existing:
+            fields["sha"] = existing["sha"]
+        if not self.request(path, method="PUT" if existing else "POST", fields=fields):
+            raise MirrorError("Gitee stable manifest write was not confirmed")
+        raw = f"https://gitee.com/{DEST_OWNER}/{DEST_REPO}/raw/master/lynkco-update.json"
+        with tempfile.TemporaryDirectory(prefix="lynkco-current-check-") as directory:
+            path = Path(directory) / "lynkco-update.json"
+            for attempt in range(6):
+                self.download(raw, path)
+                if sha256(path) == digest:
+                    print(f"Verified Gitee stable manifest for {tag}", flush=True)
+                    return
+                if attempt < 5:
+                    time.sleep(5)
+        raise MirrorError("Gitee stable manifest checksum mismatch")
 
     def gitee_url(self, suffix):
         return f"https://gitee.com/api/v5/repos/{DEST_OWNER}/{DEST_REPO}/releases{suffix}"
@@ -284,7 +321,9 @@ def main():
     gitee_token = os.environ.get("GITEE_MIRROR_TOKEN", "")
     if not github_token or not gitee_token:
         raise MirrorError("GH_TOKEN and GITEE_MIRROR_TOKEN are required")
-    release_id = mirror(Mirror(github_token, gitee_token), tag)
+    client = Mirror(github_token, gitee_token)
+    release_id = mirror(client, tag)
+    client.publish_stable_manifest(tag)
     print(f"Verified Gitee release {tag} (id {release_id})")
 
 
