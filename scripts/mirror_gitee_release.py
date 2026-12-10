@@ -139,7 +139,7 @@ class Mirror:
         with tempfile.TemporaryDirectory(prefix="lynkco-current-check-") as directory:
             path = Path(directory) / "lynkco-update.json"
             for attempt in range(6):
-                self.download(raw, path)
+                download_gitee(self, raw, path, "lynkco-update.json (stable)")
                 if sha256(path) == digest:
                     print(f"Verified Gitee stable manifest for {tag}", flush=True)
                     return
@@ -236,6 +236,19 @@ def release_attachments(release):
     return result
 
 
+
+def download_gitee(client, url, path, name):
+    for attempt in range(4):
+        try:
+            client.download(url, path)
+            return
+        except (MirrorError, TimeoutError, ConnectionError) as exc:
+            if attempt == 3:
+                raise MirrorError(f"Gitee download failed for {name}: {exc}") from None
+            print(f"Waiting for Gitee attachment {name}: {exc}", flush=True)
+            time.sleep(5 * (attempt + 1))
+
+
 def upload_with_retry(client, tag, release_id, name, path, digest):
     for attempt in range(3):
         try:
@@ -252,7 +265,7 @@ def upload_with_retry(client, tag, release_id, name, path, digest):
             existing = release_attachments(release).get(name)
             if existing:
                 checked = path.with_suffix(path.suffix + ".retry-check")
-                client.download(existing, checked)
+                download_gitee(client, existing, checked, name)
                 if sha256(checked) != digest:
                     raise MirrorError(f"Existing Gitee attachment has different bytes: {name}") from None
                 return
@@ -287,7 +300,7 @@ def mirror(client, tag):
         attachments = release_attachments(destination)
         for name in sorted(EXPECTED):
             if name in attachments:
-                client.download(attachments[name], paths[name].with_suffix(paths[name].suffix + ".gitee"))
+                download_gitee(client, attachments[name], paths[name].with_suffix(paths[name].suffix + ".gitee"), name)
                 if sha256(paths[name].with_suffix(paths[name].suffix + ".gitee")) != assets[name][1]:
                     raise MirrorError(f"Existing Gitee attachment has different bytes: {name}")
             else:
@@ -304,7 +317,7 @@ def mirror(client, tag):
             raise MirrorError("Gitee release attachment list is incomplete")
         for name, url in attachments.items():
             checked = paths[name].with_suffix(paths[name].suffix + ".verified")
-            client.download(url, checked)
+            download_gitee(client, url, checked, name)
             if sha256(checked) != assets[name][1]:
                 raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
         if destination.get("prerelease"):
