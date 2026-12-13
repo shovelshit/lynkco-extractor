@@ -193,7 +193,7 @@ class Mirror:
                                          headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                                                   "User-Agent": "lynkco-release-mirror/1", "Accept": "application/json"})
         try:
-            with self.opener.open(request, timeout=180) as response:
+            with self.opener.open(request, timeout=600) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code in (408, 429, 500, 502, 503, 504):
@@ -250,14 +250,14 @@ def download_gitee(client, url, path, name):
 
 
 def upload_with_retry(client, tag, release_id, name, path, digest):
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             client.upload(release_id, name, path)
             return
         except RetryableUpload as err:
             # A timed-out response does not establish that Gitee rejected the upload.
             print(f"Upload {name} attempt {attempt + 1} interrupted ({err}); checking Gitee", flush=True)
-            if attempt < 2:
+            if attempt < 4:
                 time.sleep(3 * (attempt + 1))
             release = client.gitee_release(tag)
             if not release or release.get("id") != release_id:
@@ -269,7 +269,7 @@ def upload_with_retry(client, tag, release_id, name, path, digest):
                 if sha256(checked) != digest:
                     raise MirrorError(f"Existing Gitee attachment has different bytes: {name}") from None
                 return
-            if not release.get("prerelease") or attempt == 2:
+            if not release.get("prerelease") or attempt == 4:
                 raise MirrorError(f"Gitee upload remained incomplete: {name} ({err})") from None
 
 
