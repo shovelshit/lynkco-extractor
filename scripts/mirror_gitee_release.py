@@ -25,8 +25,8 @@ DEST_REPO = "lynkco-extractor-releases"
 EXPECTED = frozenset({
     "lynkco-gui-windows-amd64.exe",
     "lynkco-gui-windows-amd64.zip",
-    "lynkco-gui-darwin-arm64.zip",
-    "lynkco-gui-darwin-amd64.zip",
+    "lynkco-gui-darwin-arm64.dmg",
+    "lynkco-gui-darwin-amd64.dmg",
     "lynkco-update-windows-amd64.zip",
     "lynkco-update-darwin-arm64.zip",
     "lynkco-update-darwin-amd64.zip",

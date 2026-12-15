@@ -58,6 +58,19 @@ class FakeClient:
 
 
 class MirrorTests(unittest.TestCase):
+    def test_macos_installers_are_dmg_and_updates_remain_zip(self):
+        self.assertEqual(len(module.EXPECTED), 9)
+        for arch in ("arm64", "amd64"):
+            self.assertIn(f"lynkco-gui-darwin-{arch}.dmg", module.EXPECTED)
+            self.assertNotIn(f"lynkco-gui-darwin-{arch}.zip", module.EXPECTED)
+            self.assertIn(f"lynkco-update-darwin-{arch}.zip", module.EXPECTED)
+        client = FakeClient()
+        old_assets = client.source["assets"]
+        for asset in old_assets:
+            asset["name"] = asset["name"].replace(".dmg", ".zip")
+        with self.assertRaisesRegex(module.MirrorError, "nine expected"):
+            module.github_assets(client.source)
+
     def test_complete_then_idempotent(self):
         client = FakeClient()
         self.assertEqual(module.mirror(client, client.tag), 42)
