@@ -1,27 +1,151 @@
 # Gitee release mirror
 
-`mirror_gitee_release.py` mirrors one stable GitHub release from
-`shovelshit/lynkco-extractor`. It requires `GH_TOKEN`, `GITEE_MIRROR_TOKEN`
-and `RELEASE_TAG=vX.Y.Z` in the environment.
+`mirror_gitee_release.py` mirrors one complete, published stable GitHub release
+from `shovelshit/lynkco-extractor` to both Gitee repositories, in order:
+`shovelshit/lynkco-extractor` and `aka-ljf/lynkco-extractor-releases`.
+Only the nine exact names in `EXPECTED` are managed. Other attachments and other
+versions are never deleted. Use Actions for releases and repairs, not browser uploads.
 
-During migration it writes, in order, to Gitee `shovelshit/lynkco-extractor`
-and `aka-ljf/lynkco-extractor-releases`. Override the complete list with
-`GITEE_MIRROR_TARGETS=owner/repo,other/repo`. Empty, malformed and duplicate
-entries are rejected before any request. Each target independently receives all
-nine verified assets, then the root `lynkco-update.json` if this is GitHub's latest
-release. Existing assets must match; existing manifest updates retain the SHA-based
-PUT logic. A failure at one target does not prevent attempting the next target,
-but any failure makes the overall command fail. Rerunning reconciles existing assets.
+## Credentials and triggering
 
-Each target must have a `master` branch and the token must be permitted to write
-both repositories (including the organization's required permissions). A missing
-or inaccessible `master` produces an actionable error before writes to that target.
-For an empty repository, initialize `master` with a README in Gitee and retry;
-for an existing repository, create `master` from the intended branch first.
-The script does not overwrite branches or assume the contents API creates them:
-[Gitee API documentation](https://gitee.com/api/v5/swagger) documents POST's optional
-`branch` parameter and PUT's required blob `sha`, without promising empty-repository
-initialization. New files on an existing `master` use POST; existing files use PUT.
+The existing repository Actions secret `GITEE_MIRROR_TOKEN` is already referenced
+as `${{ secrets.GITEE_MIRROR_TOKEN }}` by `.github/workflows/gitee-release-mirror.yml`.
+Do not put its value in workflow files, inputs, shell commands, logs or artifacts.
+`GH_TOKEN` comes from `${{ github.token }}` with `contents: read`. This change does
+not read, export or rotate the Gitee secret. The token needs write permissions for
+both Gitee repositories (including organization permissions).
 
-Offline verification: `python3 -m unittest discover -s scripts -p 'test*.py' -v`.
-These tests use synthetic clients and never publish to Gitee.
+For a **new version**, first finish uploading all nine GitHub assets, including
+`lynkco-update.json` and `SHA256SUMS.txt`, to a draft release; then publish it as a
+stable release. The `release: published` event automatically mirrors it. A missing,
+extra, uploading, malformed or checksum-invalid asset blocks all Gitee writes.
+Uploading after publishing does not trigger another automatic mirror; use manual
+dispatch once the GitHub release is complete. Prereleases/drafts are not mirrored.
+
+For a **same-version replacement**, first finish replacing the canonical GitHub
+release assets and update the checksum file to match. Keep the same stable tag.
+Then run these commands (after this change is approved and published to `master`):
+
+```sh
+# Read-only preflight; downloads and hashes assets, prints each target's plan.
+gh workflow run gitee-release-mirror.yml --repo shovelshit/lynkco-extractor --ref master \
+  -f tag=vX.Y.Z -f replace_existing=true -f dry_run=true
+# Apply only after reviewing the complete GitHub release and preflight output.
+gh workflow run gitee-release-mirror.yml --repo shovelshit/lynkco-extractor --ref master \
+  -f tag=vX.Y.Z -f replace_existing=true -f dry_run=false
+```
+
+Manual dispatch defaults to `dry_run=true`, `replace_existing=false`. To repair
+missing assets without permitting changed-content replacement, set
+`replace_existing=false -f dry_run=false`. Same-hash assets always skip upload.
+Automatic published events use `replace_existing=false`, `dry_run=false`, so they
+never silently replace conflicts. An existing formal Gitee release can be repaired
+without deleting/recreating the release or changing its stable status.
+
+## Integrity, replacement and recovery
+
+Both targets use one locally downloaded GitHub snapshot: nine GitHub SHA256
+metadata digests plus the exact eight-entry `SHA256SUMS.txt` are verified before
+writes. The script rechecks source asset identity (including IDs and timestamps)
+after download, before changes, and before promotion/feed updates. An in-progress
+or changed source aborts; finish GitHub uploads and rerun. Download counters alone
+do not invalidate the snapshot.
+
+Gitee attachments are enumerated with pagination using the attachment endpoint,
+not inferred from generated source archives. Existing managed files are downloaded
+and hashed. Conflicts abort unless replacement is explicitly enabled. Only each
+conflicting attachment ID is deleted; the entire release/asset set is never deleted.
+For each conflict the current old file is downloaded to a temporary recovery copy,
+then its deletion is confirmed before upload. A failed or lost upload response is
+reconciled against remote bytes. If the new bytes are absent, recovery attempts to
+retain/restore and verify the old file. If recovery also fails, the Action fails
+with an explicit repair message; rerunning repairs missing files from verified
+GitHub assets. Do not manually delete a whole release to recover. Temporary copies
+exist only on the runner for this run, and are not exported as artifacts.
+
+Response-read interruptions (including `http.client.IncompleteRead`, other HTTP
+protocol failures and I/O errors) enter the same safe reconciliation path. Only
+the exception type is reported, never partial response bytes or exception details.
+After a replacement upload is interrupted, a fresh remote list and downloaded
+hash decide the outcome: matching new bytes are accepted without reupload or
+rollback; confirmed missing bytes trigger restoration of the old attachment rather
+than another new-file attempt. Unknown remote state stops writes and fails the run,
+without deleting or blindly overwriting anything. A failed release stage never
+advances either raw feed; rerun after the transport is healthy to finish repair.
+
+Each target's nine final attachments are freshly enumerated and fully downloaded
+and hashed before promotion. Only after **both** release targets pass does the
+script attempt the two root `lynkco-update.json` feeds, using the same verified
+manifest bytes. It checks GitHub latest before writing, uses Gitee contents SHA
+for updates, and verifies public raw bytes even when contents already match.
+Rerunning an old tag skips raw updates, preventing an old-version repair from
+replacing the latest feed. Raw caching is retried boundedly; a mismatch fails the
+run and must not be called success. A partial second-feed failure is repaired by
+rerunning; matching releases/feeds do not need reuploading.
+
+The workflow retains one global concurrency group for **all tags and targets**,
+with `cancel-in-progress: false`. Do not cancel a run during replacement; do not
+run this script or mutate the targets concurrently outside this workflow. GitHub
+may coalesce pending runs; explicitly redispatch any superseded repair that is
+still needed. Upload interruption retries are bounded and check remote state
+before retrying, including on already published releases.
+
+## Gitee API limits and operating assumptions
+
+Checked against the live [Gitee Open API 5.4.93 spec](https://gitee.com/api/v5/swagger_doc)
+([documentation](https://gitee.com/api/v5/swagger)) on 2026-12-15:
+
+- `GET /v5/repos/{owner}/{repo}/releases/{release_id}/attach_files` paginates
+  attachments (`per_page` up to 100), with `id`, `name`, `browser_download_url`.
+- `POST` to that endpoint uploads a file; `DELETE .../attach_files/{attach_file_id}`
+  deletes one attachment and returns 204. There is no documented rename, replace
+  transaction, compare-and-delete, or atomic multi-asset/multi-repository operation.
+- Contents POST creates a file on existing `master`; PUT requires the blob SHA.
+  Empty repository initialization is not promised. Both targets must already have
+  a `master` branch; missing/inaccessible branches fail before writes there.
+
+Consequently, replacement has a per-file download availability gap and may expose
+mixed old/new release attachments while running. Temporary recovery is best effort,
+not a transaction or durable backup. Process termination can leave one missing file;
+a rerun restores from GitHub. The workflow lock only coordinates this workflow;
+external writers and a new GitHub latest published between the final check and the
+Gitee write cannot be atomically excluded. Two feeds cannot switch simultaneously.
+This implementation has not performed destructive tests on production Gitee assets;
+API permission, quota, CDN latency and real workflow success remain live checks.
+
+## Verification and rollout
+
+Offline developer checks (all synthetic, no credentials or publication):
+
+```sh
+python3 -m unittest discover -s scripts -p 'test*.py' -v
+python3 -m py_compile scripts/mirror_gitee_release.py scripts/test_mirror_gitee_release.py
+git diff --check
+```
+
+Tests cover conflict opt-in, hash skip, published missing-file repair, per-file
+replacement, unrelated-asset retention, upload/delete lost responses, restoration,
+failed restoration then rerun, incomplete/changed source blocking, pagination,
+204 handling, zero-write preflight, latest race and raw no-op hash verification.
+Response interruption regressions use the real HTTP upload/read boundary with
+synthetic responses and forbidden network: accepted upload, missing upload with
+verified restoration, unknown state with no further writes, no credential details
+in diagnostics, no raw advance on failure, and safe reruns.
+
+After independent testing, acceptance and an authorized workflow publication,
+first dispatch with `dry_run=true` against an existing complete stable tag; inspect
+both target plans and raw diagnostics. This does not verify write permissions or
+replacement behavior. Next use a fully synchronized tag with
+`replace_existing=false,dry_run=false`: it should verify all nine attachments and
+both raw files without uploading or deleting (a mismatched latest raw may still be
+repaired, so inspect preflight first). For real replacement behavior, use separately
+authorized disposable Gitee repositories and synthetic releases, never delete or
+corrupt production assets for testing. Production success requires observing the
+Action's final success plus both targets' attachment SHA256 and raw verification
+messages; local tests alone are not production acceptance.
+
+For isolated test repositories only, `GITEE_MIRROR_TARGETS=owner/repo,other/repo`
+overrides the target list. Empty, malformed and duplicate entries fail before
+requests. Environment flags `REPLACE_EXISTING` and `DRY_RUN` accept only
+`true` or `false`; normal operation uses the workflow rather than exporting tokens
+locally. No browser upload or extra secret export is required.

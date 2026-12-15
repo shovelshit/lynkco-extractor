@@ -26,6 +26,7 @@ class FakeClient:
         self.attachments = {}
         self.uploads = 0
         self.promotions = 0
+        self.deletions = []
 
     def github_url(self, name):
         return f"https://github.com/{module.SOURCE}/releases/download/{self.tag}/{name}"
@@ -37,7 +38,8 @@ class FakeClient:
         if self.gitee is None:
             return None
         return {**self.gitee, "assets": [
-            {"name": name, "browser_download_url": "https://gitee.test/" + name}
+            {"id": sorted(module.EXPECTED).index(name) + 1 if name in module.EXPECTED else 999,
+             "name": name, "browser_download_url": "https://gitee.test/" + name}
             for name in self.attachments]}
 
     def create_release(self, tag, source):
@@ -51,6 +53,10 @@ class FakeClient:
     def upload(self, release_id, name, path):
         self.uploads += 1
         self.attachments[name] = Path(path).read_bytes()
+
+    def delete_attachment(self, release_id, attachment_id):
+        self.deletions.append(attachment_id)
+        del self.attachments[sorted(module.EXPECTED)[attachment_id - 1]]
 
     def download(self, url, path):
         name = url.rsplit("/", 1)[-1]
@@ -118,13 +124,13 @@ class MirrorTests(unittest.TestCase):
             module.mirror(client, client.tag)
         self.assertIsNone(client.gitee)
 
-    def test_incomplete_published_release_is_rejected(self):
+    def test_incomplete_published_release_is_repaired(self):
         client = FakeClient()
         client.create_release(client.tag, client.source)
         client.gitee["prerelease"] = False
-        with self.assertRaisesRegex(module.MirrorError, "missing attachment"):
-            module.mirror(client, client.tag)
-        self.assertEqual(client.uploads, 0)
+        module.mirror(client, client.tag)
+        self.assertEqual(client.uploads, 9)
+        self.assertEqual(client.promotions, 0)
 
     def test_tag_and_sum_validation(self):
         client = FakeClient()
@@ -133,6 +139,301 @@ class MirrorTests(unittest.TestCase):
                 module.mirror(client, tag)
         with self.assertRaisesRegex(module.MirrorError, "duplicate"):
             module.parse_sums(b"0" * 64 + b"  same\n" + b"0" * 64 + b"  same\n")
+
+
+class ReplacementTests(unittest.TestCase):
+    def complete(self):
+        client = FakeClient()
+        module.mirror(client, client.tag)
+        client.uploads = 0
+        return client
+
+    def test_replace_only_conflict_preserves_unmanaged_and_idempotent(self):
+        client = self.complete()
+        client.attachments['lynkco-update.json'] = b'old'
+        client.attachments['notes.txt'] = b'unrelated'
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(client.attachments['lynkco-update.json'], client.bytes['lynkco-update.json'])
+        self.assertEqual(client.attachments['notes.txt'], b'unrelated')
+        self.assertEqual(client.uploads, 1)
+        self.assertEqual(len(client.deletions), 1)
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(client.uploads, 1)
+        self.assertEqual(len(client.deletions), 1)
+
+    def test_failed_upload_restores_old_then_rerun_converges(self):
+        client = self.complete()
+        name = 'lynkco-update.json'
+        client.attachments[name] = b'old'
+        upload = client.upload
+        def fail_new(release_id, filename, path):
+            if Path(path).read_bytes() == client.bytes[name]:
+                raise module.MirrorError('synthetic rejection')
+            upload(release_id, filename, path)
+        with patch.object(client, 'upload', side_effect=fail_new):
+            with self.assertRaisesRegex(module.MirrorError, 'previous bytes restored'):
+                module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(client.attachments[name], b'old')
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(client.attachments[name], client.bytes[name])
+
+    def test_failed_recovery_leaves_missing_repairable_on_rerun(self):
+        client = self.complete()
+        client.attachments['lynkco-update.json'] = b'old'
+        with patch.object(client, 'upload', side_effect=module.MirrorError('synthetic outage')):
+            with self.assertRaisesRegex(module.MirrorError, 'recovery failed'):
+                module.mirror(client, client.tag, replace_existing=True)
+        self.assertNotIn('lynkco-update.json', client.attachments)
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(client.attachments, client.bytes)
+
+    def test_replacement_and_delete_lost_responses_are_reconciled(self):
+        for phase in ('delete', 'upload'):
+            client = self.complete()
+            client.attachments['lynkco-update.json'] = b'old'
+            method = client.delete_attachment if phase == 'delete' else client.upload
+            def lost(*args):
+                method(*args)
+                raise module.MirrorError('lost response')
+            with patch.object(client, 'delete_attachment' if phase == 'delete' else 'upload', side_effect=lost):
+                if phase == 'delete':
+                    with self.assertRaisesRegex(module.MirrorError, 'previous bytes restored'):
+                        module.mirror(client, client.tag, replace_existing=True)
+                    self.assertEqual(client.attachments['lynkco-update.json'], b'old')
+                else:
+                    module.mirror(client, client.tag, replace_existing=True)
+                    self.assertEqual(client.attachments['lynkco-update.json'], client.bytes['lynkco-update.json'])
+            module.mirror(client, client.tag, replace_existing=True)
+            self.assertEqual(client.attachments, client.bytes)
+
+    def test_dry_run_performs_zero_writes_for_new_and_conflicting_releases(self):
+        for exists in (False, True):
+            client = self.complete() if exists else FakeClient()
+            if exists:
+                client.attachments['lynkco-update.json'] = b'old'
+            before = dict(client.attachments)
+            with patch.object(client, 'upload', side_effect=AssertionError('write')), \
+                 patch.object(client, 'delete_attachment', side_effect=AssertionError('write')), \
+                 patch.object(client, 'create_release', side_effect=AssertionError('write')), \
+                 patch.object(client, 'promote_release', side_effect=AssertionError('write')):
+                module.mirror(client, client.tag, replace_existing=True, dry_run=True)
+            self.assertEqual(client.attachments, before)
+
+    def test_incomplete_or_uploading_source_has_zero_writes(self):
+        for mode in ('missing', 'uploading', 'sums'):
+            client = FakeClient()
+            if mode == 'missing':
+                client.source['assets'].pop()
+            elif mode == 'uploading':
+                client.source['assets'][0]['state'] = 'starter'
+            else:
+                client.bytes['SHA256SUMS.txt'] = b'bad sums'
+                for asset in client.source['assets']:
+                    if asset['name'] == 'SHA256SUMS.txt':
+                        asset['digest'] = 'sha256:' + hashlib.sha256(b'bad sums').hexdigest()
+            with self.assertRaises(module.MirrorError):
+                module.mirror(client, client.tag, replace_existing=True)
+            self.assertIsNone(client.gitee)
+            self.assertEqual(client.deletions, [])
+
+    def test_source_changed_after_download_blocks_writes(self):
+        import copy
+        client = FakeClient()
+        source = copy.deepcopy(client.source)
+        with patch.object(client, 'github_release', side_effect=[source, {**source, 'updated_at': 'changed'}]):
+            with self.assertRaisesRegex(module.MirrorError, 'changed during'):
+                module.mirror(client, client.tag, replace_existing=True)
+        self.assertIsNone(client.gitee)
+
+    def test_download_count_change_does_not_invalidate_snapshot(self):
+        import copy
+        client = FakeClient()
+        source = copy.deepcopy(client.source)
+        client.source['assets'][0]['download_count'] = 123
+        module.ensure_source_unchanged(client, client.tag, source)
+
+
+class TransportInterruptionTests(unittest.TestCase):
+    class BrokenResponse:
+        status = 200
+
+        def __init__(self, error):
+            self.error = error
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *args):
+            raise self.error
+
+    def interrupted_replacement(self, accepted, unknown=False):
+        import contextlib
+        import io
+        import socket
+        output = io.StringIO()
+        secret = 'SYNTHETIC-NOT-A-REAL-TOKEN'
+        wire = module.Mirror(secret, secret)
+        clients = [FakeClient(), FakeClient()]
+        raws = []
+        attempts = []
+        name = 'lynkco-update.json'
+        with contextlib.redirect_stdout(output):
+            for client in clients:
+                module.mirror(client, client.tag)
+                client.uploads = 0
+                client.require_master = lambda: None
+                client.publish_stable_manifest = lambda *args, **kwargs: raws.append(args[0])
+        first = clients[0]
+        first.attachments[name] = b'old'
+        upload = first.upload
+        lookup = first.gitee_release
+        def interrupted(release_id, filename, path):
+            attempts.append(Path(path).read_bytes())
+            if len(attempts) == 1:
+                if accepted:
+                    upload(release_id, filename, path)
+                # Real multipart upload + real JSON response reading boundary.
+                # Put a synthetic secret in partial response bytes to catch leaks.
+                error = module.http.client.IncompleteRead(secret.encode(), 100)
+                with patch.object(wire.opener, 'open', return_value=self.BrokenResponse(error)):
+                    return wire.upload(release_id, filename, path)
+            return upload(release_id, filename, path)
+        def uncertain_lookup(tag):
+            if attempts and unknown:
+                # Real API response boundary must normalize read failure too.
+                error = module.http.client.IncompleteRead(secret.encode(), 100)
+                with patch.object(wire.opener, 'open', return_value=self.BrokenResponse(error)):
+                    return wire.request('https://gitee.test/list')
+            return lookup(tag)
+        first.upload = interrupted
+        first.gitee_release = uncertain_lookup
+        failure = None
+        # Explicitly forbid network, including accidental unmocked calls.
+        with patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), \
+             patch.object(module.time, 'sleep'), patch.object(module, 'Mirror', side_effect=clients):
+            try:
+                module.mirror_targets(secret, secret, first.tag, module.DEFAULT_TARGETS,
+                                      replace_existing=True)
+            except module.MirrorError as error:
+                failure = error
+        self.assertNotIn(secret, output.getvalue() + str(failure))
+        self.assertEqual(len(first.deletions), 1)
+        if unknown:
+            self.assertIsNotNone(failure)
+            self.assertIn('recovery failed', str(failure))
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(raws, [])
+        elif accepted:
+            self.assertIsNone(failure)
+            self.assertEqual(attempts, [first.bytes[name]])
+            self.assertEqual(first.attachments[name], first.bytes[name])
+            self.assertEqual(len(raws), 2)
+        else:
+            self.assertIsNotNone(failure)
+            self.assertIn('previous bytes restored', str(failure))
+            self.assertEqual(attempts, [first.bytes[name], b'old'])
+            self.assertEqual(first.attachments[name], b'old')
+            self.assertEqual(raws, [])
+        # With transport restored, all outcomes converge safely on rerun.
+        first.upload = upload
+        first.gitee_release = lookup
+        with patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')), \
+             contextlib.redirect_stdout(output), patch.object(module, 'Mirror', side_effect=clients):
+            module.mirror_targets(secret, secret, first.tag, module.DEFAULT_TARGETS,
+                                  replace_existing=True)
+        self.assertEqual(first.attachments, first.bytes)
+        self.assertEqual(first.uploads, 1 if accepted or unknown else 2)
+        self.assertNotIn(secret, output.getvalue())
+
+    def test_interrupted_response_after_acceptance_does_not_repeat_or_restore(self):
+        self.interrupted_replacement(accepted=True)
+
+    def test_interrupted_response_without_acceptance_restores_and_blocks_raw(self):
+        self.interrupted_replacement(accepted=False)
+
+    def test_interrupted_response_with_unknown_state_never_blindly_writes(self):
+        self.interrupted_replacement(accepted=False, unknown=True)
+
+    def test_transport_boundaries_normalize_related_response_errors_without_details(self):
+        secret = 'SYNTHETIC-NOT-A-REAL-TOKEN'
+        client = module.Mirror(secret, secret)
+        for error in (module.http.client.IncompleteRead(secret.encode(), 100),
+                      module.http.client.BadStatusLine(secret), OSError(secret)):
+            for operation in ('request', 'download', 'upload'):
+                with self.subTest(error=type(error).__name__, operation=operation), \
+                     tempfile.TemporaryDirectory() as directory, \
+                     patch.object(client.opener, 'open', return_value=self.BrokenResponse(error)):
+                    path = Path(directory) / 'asset'
+                    path.write_bytes(b'synthetic')
+                    with self.assertRaises(module.MirrorError) as raised:
+                        if operation == 'request':
+                            client.request('https://gitee.test/api')
+                        elif operation == 'download':
+                            client.download('https://gitee.test/asset', path)
+                        else:
+                            client.upload(42, 'asset', path)
+                    self.assertNotIn(secret, str(raised.exception))
+                    self.assertIn(type(error).__name__, str(raised.exception))
+                    if operation == 'upload':
+                        self.assertIsInstance(raised.exception, module.RetryableUpload)
+
+
+class ApiTests(unittest.TestCase):
+    def test_attachment_pagination_uses_ids_and_preserves_unmanaged(self):
+        client = module.Mirror('gh', 'synthetic')
+        batch = [{'id': i, 'name': f'note-{i}'} for i in range(100)]
+        expected = {'id': 123, 'name': 'lynkco-update.json', 'browser_download_url': 'https://gitee.test/feed'}
+        with patch.object(client, 'request', side_effect=[{'id': 42}, batch, [expected]]) as request:
+            release = client.gitee_release('v1.2.3')
+        self.assertEqual(len(release['assets']), 101)
+        self.assertEqual(release['assets'][-1], expected)
+        self.assertIn('per_page=100&page=2', request.call_args.args[0])
+
+    def test_delete_only_exact_attachment_and_accept_204(self):
+        client = module.Mirror('gh', 'synthetic')
+        with patch.object(client, 'request') as request:
+            for invalid in (None, True, '123', -1):
+                with self.assertRaises(module.MirrorError):
+                    client.delete_attachment(42, invalid)
+            request.assert_not_called()
+            client.delete_attachment(42, 123)
+            self.assertIn('/releases/42/attach_files/123?', request.call_args.args[0])
+            self.assertEqual(request.call_args.kwargs['method'], 'DELETE')
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value.status = 204
+        with patch.object(client.opener, 'open', return_value=response):
+            self.assertTrue(client.request('https://gitee.test/attachment', method='DELETE'))
+
+    def test_latest_race_blocks_raw_write_and_dry_run_has_no_writes(self):
+        source = FakeClient()
+        client = module.Mirror('gh', 'synthetic')
+        with tempfile.TemporaryDirectory() as directory:
+            prepared = module.prepare_source(source, source.tag, directory)
+            with patch.object(client, 'request', side_effect=[source.source, source.source, None, {'tag_name': 'v9.0.0'}]) as request:
+                with self.assertRaisesRegex(module.MirrorError, 'latest changed before'):
+                    client.publish_stable_manifest(source.tag, prepared)
+                self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET' for call in request.call_args_list))
+            with patch.object(client, 'request', side_effect=[source.source, source.source, None]) as request, \
+                 patch.object(client, 'download', side_effect=lambda url, path: Path(path).write_bytes(b'stale')):
+                client.publish_stable_manifest(source.tag, prepared, dry_run=True)
+                self.assertTrue(all(call.kwargs.get('method', 'GET') == 'GET' for call in request.call_args_list))
+
+    def test_raw_noop_still_requires_download_hash_verification(self):
+        source = FakeClient()
+        client = module.Mirror('gh', 'synthetic')
+        encoded = module.base64.b64encode(source.bytes['lynkco-update.json']).decode()
+        with tempfile.TemporaryDirectory() as directory:
+            prepared = module.prepare_source(source, source.tag, directory)
+            with patch.object(client, 'request', side_effect=[source.source, source.source, {'content': encoded}]), \
+                 patch.object(client, 'download', side_effect=lambda url, path: Path(path).write_bytes(b'stale')), \
+                 patch.object(module.time, 'sleep'):
+                with self.assertRaisesRegex(module.MirrorError, 'stable manifest checksum mismatch'):
+                    client.publish_stable_manifest(source.tag, prepared)
 
 
 class MultiTargetTests(unittest.TestCase):
@@ -151,7 +452,7 @@ class MultiTargetTests(unittest.TestCase):
             client = FakeClient()
             client.require_master = lambda: None
             client.manifests = []
-            client.publish_stable_manifest = client.manifests.append
+            client.publish_stable_manifest = lambda tag, prepared, **kwargs: client.manifests.append(tag)
             clients.append((target, client))
             return client
         with patch.object(module, 'Mirror', side_effect=factory):
@@ -171,7 +472,7 @@ class MultiTargetTests(unittest.TestCase):
                 if target == module.DEFAULT_TARGETS[0]:
                     raise module.MirrorError('initialize master')
             client.require_master = require_master
-            client.publish_stable_manifest = lambda tag: None
+            client.publish_stable_manifest = lambda tag, prepared, **kwargs: None
             clients.append(client)
             return client
         with patch.object(module, 'Mirror', side_effect=factory):
@@ -179,6 +480,33 @@ class MultiTargetTests(unittest.TestCase):
                 module.mirror_targets('gh', 'token', 'v0.2.6', module.DEFAULT_TARGETS)
         self.assertEqual(clients[0].uploads, 0)
         self.assertEqual(clients[1].uploads, 9)
+
+    def test_raw_phase_waits_for_both_releases_and_skips_on_failure(self):
+        for fail in (False, True):
+            clients = []
+            events = []
+            def factory(gh, token, target):
+                client = FakeClient()
+                client.require_master = lambda: None
+                promote = client.promote_release
+                def promotion(*args):
+                    events.append('release:' + target[0])
+                    if fail and target == module.DEFAULT_TARGETS[1]:
+                        raise module.MirrorError('synthetic second failure')
+                    promote(*args)
+                client.promote_release = promotion
+                client.publish_stable_manifest = lambda *args, **kwargs: events.append('raw:' + target[0])
+                clients.append(client)
+                return client
+            with patch.object(module, 'Mirror', side_effect=factory):
+                if fail:
+                    with self.assertRaisesRegex(module.MirrorError, 'synthetic second failure'):
+                        module.mirror_targets('gh', 'synthetic', 'v0.2.6', module.DEFAULT_TARGETS)
+                    self.assertTrue(all(not event.startswith('raw:') for event in events))
+                else:
+                    module.mirror_targets('gh', 'synthetic', 'v0.2.6', module.DEFAULT_TARGETS)
+                    self.assertEqual(events, ['release:shovelshit', 'release:aka-ljf',
+                                              'raw:shovelshit', 'raw:aka-ljf'])
 
     def test_urls_are_scoped_to_each_target(self):
         for target in module.DEFAULT_TARGETS:
@@ -204,29 +532,35 @@ class MultiTargetTests(unittest.TestCase):
                     encoded = module.base64.b64encode(source.bytes['lynkco-update.json']).decode()
                     existing = None if state == 'absent' else {
                         'sha': 'old-sha', 'content': encoded if state == 'same' else 'old'}
-                    responses = [source.source, existing] + ([] if state == 'same' else [{'content': {}}])
+                    responses = [source.source, source.source, existing] + ([] if state == 'same' else [source.source, {'content': {}}])
                     def download(url, path):
                         Path(path).write_bytes(source.bytes['lynkco-update.json'])
-                    with patch.object(client, 'request', side_effect=responses) as request, \
-                         patch.object(client, 'download', side_effect=download) as get:
-                        client.publish_stable_manifest(source.tag)
-                    self.assertIn('/' + '/'.join(target) + '/contents/lynkco-update.json?',
-                                  request.call_args_list[1].args[0])
-                    if state == 'same':
-                        self.assertEqual(request.call_count, 2)
-                        continue
-                    write = request.call_args_list[2]
-                    self.assertEqual(write.kwargs['method'], 'POST' if state == 'absent' else 'PUT')
-                    self.assertEqual(write.kwargs['fields']['branch'], 'master')
-                    self.assertEqual(write.kwargs['fields']['content'], encoded)
-                    self.assertEqual(write.kwargs['fields'].get('sha'), None if state == 'absent' else 'old-sha')
-                    self.assertEqual(get.call_args.args[0],
-                        'https://gitee.com/' + '/'.join(target) + '/raw/master/lynkco-update.json')
+                    with tempfile.TemporaryDirectory() as directory:
+                        prepared = module.prepare_source(source, source.tag, directory)
+                        self._check_manifest(client, source, prepared, responses, download, target, state, encoded)
+
+    def _check_manifest(self, client, source, prepared, responses, download, target, state, encoded):
+        with patch.object(client, 'request', side_effect=responses) as request, \
+             patch.object(client, 'download', side_effect=download) as get:
+            client.publish_stable_manifest(source.tag, prepared)
+        self.assertIn('/' + '/'.join(target) + '/contents/lynkco-update.json?',
+                      request.call_args_list[2].args[0])
+        if state == 'same':
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(get.call_args.args[0], 'https://gitee.com/' + '/'.join(target) + '/raw/master/lynkco-update.json')
+            return
+        write = request.call_args_list[4]
+        self.assertEqual(write.kwargs['method'], 'POST' if state == 'absent' else 'PUT')
+        self.assertEqual(write.kwargs['fields']['branch'], 'master')
+        self.assertEqual(write.kwargs['fields']['content'], encoded)
+        self.assertEqual(write.kwargs['fields'].get('sha'), None if state == 'absent' else 'old-sha')
+        self.assertEqual(get.call_args.args[0],
+            'https://gitee.com/' + '/'.join(target) + '/raw/master/lynkco-update.json')
 
     def test_old_tag_does_not_replace_latest_manifest(self):
         client = module.Mirror('gh', 'token')
-        with patch.object(client, 'request', return_value={'tag_name': 'v1.0.0'}) as request:
-            client.publish_stable_manifest('v0.2.6')
+        with patch.object(module, 'ensure_source_unchanged'), patch.object(client, 'request', return_value={'tag_name': 'v1.0.0'}) as request:
+            client.publish_stable_manifest('v0.2.6', ({}, {}, {}))
         self.assertEqual(request.call_count, 1)
 
 

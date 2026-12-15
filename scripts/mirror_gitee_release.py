@@ -7,6 +7,7 @@ Credentials are read from the environment and never included in diagnostics.
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -34,6 +35,9 @@ EXPECTED = frozenset({
 })
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 MAX_BYTES = 200 * 1024 * 1024
+# Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
+# errors. Only exception types, never their potentially sensitive text, are logged.
+TRANSPORT_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
 
 
 class MirrorError(Exception):
@@ -98,12 +102,12 @@ class Mirror:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
             with self.opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
-                return json.load(response)
+                return True if response.status == 204 else json.load(response)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
             raise MirrorError(f"{method} request failed with HTTP {exc.code}") from None
-        except (urllib.error.URLError, ValueError) as exc:
+        except (*TRANSPORT_ERRORS, ValueError) as exc:
             raise MirrorError(f"{method} request failed: {type(exc).__name__}") from None
 
     def github_release(self, tag):
@@ -111,40 +115,54 @@ class Mirror:
         return self.request(f"https://api.github.com/repos/{SOURCE}/releases/tags/{quoted}", token=self.github_token,
                             accept="application/vnd.github+json")
 
-    def publish_stable_manifest(self, tag):
+    def publish_stable_manifest(self, tag, prepared, dry_run=False):
+        source, paths, assets = prepared
+        # Never download a new, potentially changed manifest after release verification.
+        ensure_source_unchanged(self, tag, source)
         latest = self.request(f"https://api.github.com/repos/{SOURCE}/releases/latest",
                               token=self.github_token, accept="application/vnd.github+json")
         if not latest or latest.get("tag_name") != tag:
+            print(f"Skip stable manifest: {tag} is not GitHub latest", flush=True)
             return
-        assets = github_assets(latest)
-        url, digest = assets["lynkco-update.json"]
-        with tempfile.TemporaryDirectory(prefix="lynkco-current-") as directory:
-            manifest = Path(directory) / "lynkco-update.json"
-            self.download(url, manifest)
-            if sha256(manifest) != digest:
-                raise MirrorError("Current manifest GitHub checksum mismatch")
-            encoded = base64.b64encode(manifest.read_bytes()).decode("ascii")
+        if github_assets(latest) != assets:
+            raise MirrorError("GitHub latest changed; retry with a complete source release")
+        digest = assets["lynkco-update.json"][1]
+        encoded = base64.b64encode(paths["lynkco-update.json"].read_bytes()).decode("ascii")
         path = f"https://gitee.com/api/v5/repos/{self.owner}/{self.repo}/contents/lynkco-update.json"
         query = urllib.parse.urlencode({"access_token": self.gitee_token, "ref": "master"})
         existing = self.request(f"{path}?{query}")
-        if existing and "".join(existing.get("content", "").split()) == encoded:
+        needs_write = not existing or "".join(existing.get("content", "").split()) != encoded
+        if dry_run:
+            print(f"Stable manifest {tag}: {'would update' if needs_write else 'contents match'}", flush=True)
+            raw = f"https://gitee.com/{self.owner}/{self.repo}/raw/master/lynkco-update.json"
+            checked = paths["lynkco-update.json"].with_suffix(".raw-check")
+            try:
+                download_gitee(self, raw, checked, "lynkco-update.json (preflight)")
+                print(f"Stable raw {tag}: {'matches' if sha256(checked) == digest else 'differs'}", flush=True)
+            except MirrorError:
+                print(f"Stable raw {tag}: unavailable", flush=True)
             return
-        fields = {"access_token": self.gitee_token, "branch": "master", "content": encoded,
-                  "message": f"Publish signed update manifest for {tag}"}
-        if existing:
-            fields["sha"] = existing["sha"]
-        if not self.request(path, method="PUT" if existing else "POST", fields=fields):
-            raise MirrorError("Gitee stable manifest write was not confirmed")
+        if needs_write:
+            # Recheck immediately before writing; Actions serializes all mirror tags.
+            current = self.request(f"https://api.github.com/repos/{SOURCE}/releases/latest",
+                                   token=self.github_token, accept="application/vnd.github+json")
+            if not current or current.get("tag_name") != tag or github_assets(current) != assets:
+                raise MirrorError("GitHub latest changed before manifest write; rerun")
+            fields = {"access_token": self.gitee_token, "branch": "master", "content": encoded,
+                      "message": f"Publish signed update manifest for {tag}"}
+            if existing:
+                fields["sha"] = existing["sha"]
+            if not self.request(path, method="PUT" if existing else "POST", fields=fields):
+                raise MirrorError("Gitee stable manifest write was not confirmed")
         raw = f"https://gitee.com/{self.owner}/{self.repo}/raw/master/lynkco-update.json"
-        with tempfile.TemporaryDirectory(prefix="lynkco-current-check-") as directory:
-            path = Path(directory) / "lynkco-update.json"
-            for attempt in range(6):
-                download_gitee(self, raw, path, "lynkco-update.json (stable)")
-                if sha256(path) == digest:
-                    print(f"Verified Gitee stable manifest for {tag}", flush=True)
-                    return
-                if attempt < 5:
-                    time.sleep(5)
+        checked = paths["lynkco-update.json"].with_suffix(".raw-check")
+        for attempt in range(6):
+            download_gitee(self, raw, checked, "lynkco-update.json (stable)")
+            if sha256(checked) == digest:
+                print(f"Verified Gitee stable manifest for {tag}", flush=True)
+                return
+            if attempt < 5:
+                time.sleep(5)
         raise MirrorError("Gitee stable manifest checksum mismatch")
 
     def require_master(self):
@@ -166,7 +184,27 @@ class Mirror:
     def gitee_release(self, tag):
         quoted = urllib.parse.quote(tag, safe="")
         query = urllib.parse.urlencode({"access_token": self.gitee_token})
-        return self.request(self.gitee_url(f"/tags/{quoted}?{query}"))
+        release = self.request(self.gitee_url(f"/tags/{quoted}?{query}"))
+        if release:
+            attachments = []
+            for page in range(1, 101):
+                batch = self.request(self.gitee_url(
+                    f"/{release['id']}/attach_files?{query}&per_page=100&page={page}"))
+                if not isinstance(batch, list):
+                    raise MirrorError("Gitee attachment enumeration failed")
+                attachments.extend(batch)
+                if len(batch) < 100:
+                    break
+            else:
+                raise MirrorError("Gitee attachment enumeration exceeded safe page limit")
+            release["assets"] = attachments
+        return release
+
+    def delete_attachment(self, release_id, attachment_id):
+        if not isinstance(attachment_id, int) or isinstance(attachment_id, bool) or attachment_id <= 0:
+            raise MirrorError("Gitee attachment has no valid ID; refusing deletion")
+        query = urllib.parse.urlencode({"access_token": self.gitee_token})
+        self.request(self.gitee_url(f"/{release_id}/attach_files/{attachment_id}?{query}"), method="DELETE")
 
     def create_release(self, tag, source):
         fields = {"access_token": self.gitee_token, "tag_name": tag, "name": source.get("name") or tag,
@@ -193,7 +231,7 @@ class Mirror:
                         output.write(chunk)
         except urllib.error.HTTPError as exc:
             raise MirrorError(f"Asset download failed with HTTP {exc.code}") from None
-        except urllib.error.URLError as exc:
+        except TRANSPORT_ERRORS as exc:
             raise MirrorError(f"Asset download failed: {type(exc).__name__}") from None
 
     def upload(self, release_id, name, path):
@@ -212,7 +250,7 @@ class Mirror:
             if exc.code in (408, 429, 500, 502, 503, 504):
                 raise RetryableUpload(f"HTTP {exc.code}") from None
             raise MirrorError(f"Asset upload failed with HTTP {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+        except TRANSPORT_ERRORS as exc:
             raise RetryableUpload(type(exc).__name__) from None
         except ValueError as exc:
             raise MirrorError(f"Asset upload failed: {type(exc).__name__}") from None
@@ -226,6 +264,8 @@ def github_assets(source):
     result = {}
     for asset in assets:
         name = asset["name"]
+        if asset.get("state", "uploaded") != "uploaded":
+            raise MirrorError(f"GitHub asset is not fully uploaded: {name}")
         expected_url = f"https://github.com/{SOURCE}/releases/download/{source['tag_name']}/{name}"
         if asset.get("browser_download_url") != expected_url:
             raise MirrorError(f"Unexpected GitHub download URL for {name}")
@@ -262,7 +302,7 @@ def download_gitee(client, url, path, name):
             time.sleep(5 * (attempt + 1))
 
 
-def upload_with_retry(client, tag, release_id, name, path, digest):
+def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing=True):
     for attempt in range(5):
         try:
             client.upload(release_id, name, path)
@@ -282,46 +322,135 @@ def upload_with_retry(client, tag, release_id, name, path, digest):
                 if sha256(checked) != digest:
                     raise MirrorError(f"Existing Gitee attachment has different bytes: {name}") from None
                 return
-            if not release.get("prerelease") or attempt == 4:
+            if not retry_missing or attempt == 4:
                 raise MirrorError(f"Gitee upload remained incomplete: {name} ({err})") from None
 
 
-def mirror(client, tag):
+def ensure_source_unchanged(client, tag, source):
+    # Includes asset IDs/timestamps/sizes when GitHub supplies them, not just names.
+    def identity(release):
+        if not release:
+            return None
+        return ({key: release.get(key) for key in
+                 ("id", "tag_name", "draft", "prerelease", "name", "body", "published_at", "updated_at")},
+                sorted((tuple((key, asset.get(key)) for key in
+                              ("id", "name", "size", "state", "digest", "updated_at", "browser_download_url"))
+                        for asset in release.get("assets", [])), key=str))
+    if identity(client.github_release(tag)) != identity(source):
+        raise MirrorError("GitHub release changed during mirroring; rerun after uploads finish")
+
+
+def prepare_source(client, tag, directory):
     if not TAG.fullmatch(tag):
         raise MirrorError("Only canonical stable vX.Y.Z tags are supported")
     source = client.github_release(tag)
     if not source or source.get("tag_name") != tag or source.get("draft") or source.get("prerelease"):
         raise MirrorError("GitHub stable published release is unavailable")
     assets = github_assets(source)
-    with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
-        paths = {name: Path(directory) / name for name in EXPECTED}
-        for name, (url, digest) in assets.items():
-            client.download(url, paths[name])
-            if sha256(paths[name]) != digest:
-                raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
-        sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
-        for name, digest in sums.items():
-            if sha256(paths[name]) != digest:
-                raise MirrorError(f"SHA256SUMS.txt mismatch: {name}")
+    paths = {name: Path(directory) / name for name in EXPECTED}
+    for name, (url, digest) in assets.items():
+        client.download(url, paths[name])
+        if sha256(paths[name]) != digest:
+            raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
+    sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
+    for name, digest in sums.items():
+        if sha256(paths[name]) != digest:
+            raise MirrorError(f"SHA256SUMS.txt mismatch: {name}")
+    ensure_source_unchanged(client, tag, source)
+    return source, paths, assets
 
+
+def replace_attachment(client, tag, release_id, name, path, digest, backup):
+    # API offers DELETE + POST, not rename or a transactional replacement.
+    # Re-read the ID and bytes immediately before touching just this attachment.
+    current = client.gitee_release(tag)
+    if not current or current.get("id") != release_id:
+        raise MirrorError("Gitee release changed before replacement")
+    attachments = release_attachments(current)
+    url = attachments.get(name)
+    if not url:
+        upload_with_retry(client, tag, release_id, name, path, digest)
+        return
+    download_gitee(client, url, backup, name)
+    old_digest = sha256(backup)
+    if old_digest == digest:
+        return
+    asset = next(asset for asset in current["assets"] if asset.get("name") == name)
+    try:
+        client.delete_attachment(release_id, asset.get("id"))
+        remaining = client.gitee_release(tag)
+        if not remaining or remaining.get("id") != release_id or name in release_attachments(remaining):
+            raise MirrorError(f"Gitee deletion not confirmed: {name}")
+        # After deletion, an interrupted upload must be reconciled first. If
+        # actually missing, restore old bytes rather than repeatedly writing new.
+        upload_with_retry(client, tag, release_id, name, path, digest, retry_missing=False)
+    except MirrorError as failure:
+        # A lost response can mean success. Never delete a newly observed asset.
+        try:
+            remaining = client.gitee_release(tag)
+            if not remaining or remaining.get("id") != release_id:
+                raise MirrorError("Gitee release changed during recovery")
+            url = release_attachments(remaining).get(name)
+            if url:
+                checked = path.with_suffix(path.suffix + ".recovery-check")
+                download_gitee(client, url, checked, name)
+                if sha256(checked) == digest:
+                    return
+                if sha256(checked) != old_digest:
+                    raise MirrorError("Unexpected attachment bytes; refusing recovery overwrite")
+            else:
+                upload_with_retry(client, tag, release_id, name, backup, old_digest)
+                remaining = client.gitee_release(tag)
+                if not remaining or remaining.get("id") != release_id:
+                    raise MirrorError("Gitee release changed after recovery")
+                url = release_attachments(remaining).get(name)
+                if not url:
+                    raise MirrorError("Restored attachment missing")
+                checked = path.with_suffix(path.suffix + ".restore-check")
+                download_gitee(client, url, checked, name)
+                if sha256(checked) != old_digest:
+                    raise MirrorError("Restored attachment checksum mismatch")
+            print(f"Previous attachment retained/restored: {name}; rerun to finish", flush=True)
+        except MirrorError as recovery:
+            raise MirrorError(f"Replacement failed for {name}; recovery failed ({recovery}); "
+                              "rerun the Action to repair from GitHub") from None
+        raise MirrorError(f"Replacement failed for {name}: {failure}; previous bytes restored; rerun") from None
+
+
+def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
+    with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
+        source, paths, assets = prepared or prepare_source(client, tag, directory)
         destination = client.gitee_release(tag)
+        # Preflight every managed existing attachment before any target mutation.
+        attachments = release_attachments(destination or {})
+        conflicts = []
+        for name, url in attachments.items():
+            checked = Path(directory) / (name + ".gitee")
+            download_gitee(client, url, checked, name)
+            if sha256(checked) != assets[name][1]:
+                conflicts.append(name)
+        print(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
+              f"add {len(EXPECTED - attachments.keys())}, replace {len(conflicts)}", flush=True)
+        if conflicts and not replace_existing:
+            raise MirrorError("Existing Gitee attachment has different bytes: " + ", ".join(conflicts) +
+                              "; dispatch with replace_existing=true after reviewing GitHub assets")
+        if dry_run:
+            return destination.get("id") if destination else None
+        ensure_source_unchanged(client, tag, source)
         if destination is None:
             destination = client.create_release(tag, source)
         if not destination or destination.get("tag_name") != tag or not destination.get("id"):
             raise MirrorError("Gitee release creation or lookup returned an invalid release")
         release_id = destination["id"]
-        attachments = release_attachments(destination)
-        for name in sorted(EXPECTED):
-            if name in attachments:
-                download_gitee(client, attachments[name], paths[name].with_suffix(paths[name].suffix + ".gitee"), name)
-                if sha256(paths[name].with_suffix(paths[name].suffix + ".gitee")) != assets[name][1]:
-                    raise MirrorError(f"Existing Gitee attachment has different bytes: {name}")
-            else:
-                if not destination.get("prerelease"):
-                    raise MirrorError(f"Published Gitee release is missing attachment: {name}")
+        # Update archives before the release manifest/checksum list; raw is last.
+        for name in sorted(EXPECTED, key=lambda name: (name in {"lynkco-update.json", "SHA256SUMS.txt"}, name)):
+            if name in conflicts:
+                ensure_source_unchanged(client, tag, source)
+                replace_attachment(client, tag, release_id, name, paths[name], assets[name][1],
+                                   Path(directory) / (name + ".backup"))
+            elif name not in attachments:
                 print(f"Uploading {name}", flush=True)
                 upload_with_retry(client, tag, release_id, name, paths[name], assets[name][1])
-        # Fresh lookup and full download check before making the release public.
         destination = client.gitee_release(tag)
         if not destination or destination.get("id") != release_id:
             raise MirrorError("Gitee release disappeared after upload")
@@ -329,10 +458,11 @@ def mirror(client, tag):
         if set(attachments) != EXPECTED:
             raise MirrorError("Gitee release attachment list is incomplete")
         for name, url in attachments.items():
-            checked = paths[name].with_suffix(paths[name].suffix + ".verified")
+            checked = Path(directory) / (name + ".verified")
             download_gitee(client, url, checked, name)
             if sha256(checked) != assets[name][1]:
                 raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
+        ensure_source_unchanged(client, tag, source)
         if destination.get("prerelease"):
             client.promote_release(release_id, tag, source)
             final = client.gitee_release(tag)
@@ -357,26 +487,43 @@ def parse_targets(value=None):
     return tuple(targets)
 
 
-def mirror_targets(github_token, gitee_token, tag, targets):
+def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=False, dry_run=False):
     failures = []
     results = []
-    for target in targets:
-        label = "/".join(target)
-        client = Mirror(github_token, gitee_token, target)
-        try:
-            client.require_master()
-            release_id = mirror(client, tag)
-            client.publish_stable_manifest(tag)
-        except MirrorError as error:
-            # Still attempt the legacy target so old clients are not stranded
-            # when the new organization's permissions/bootstrap are incomplete.
-            failures.append(f"{label}: {error}")
-            continue
-        results.append((target, release_id))
-        print(f"Verified Gitee release {label} {tag} (id {release_id})", flush=True)
+    with tempfile.TemporaryDirectory(prefix="lynkco-source-") as directory:
+        # Both targets must use one verified GitHub snapshot, even on partial failure.
+        first = Mirror(github_token, gitee_token, targets[0])
+        prepared = prepare_source(first, tag, directory)
+        verified_clients = []
+        for index, target in enumerate(targets):
+            label = "/".join(target)
+            client = first if index == 0 else Mirror(github_token, gitee_token, target)
+            try:
+                client.require_master()
+                release_id = mirror(client, tag, replace_existing, dry_run, prepared)
+            except MirrorError as error:
+                failures.append(f"{label}: {error}")
+                continue
+            results.append((target, release_id))
+            verified_clients.append((label, client))
+            print(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
+        # Do not advance either raw feed if any release failed verification.
+        if not failures or dry_run:
+            for label, client in verified_clients:
+                try:
+                    client.publish_stable_manifest(tag, prepared, dry_run=dry_run)
+                except MirrorError as error:
+                    failures.append(f"{label}: {error}")
     if failures:
         raise MirrorError("; ".join(failures))
     return results
+
+
+def env_flag(name):
+    value = os.environ.get(name, "false").lower()
+    if value not in ("true", "false"):
+        raise MirrorError(f"{name} must be true or false")
+    return value == "true"
 
 
 def main():
@@ -386,7 +533,8 @@ def main():
     if not github_token or not gitee_token:
         raise MirrorError("GH_TOKEN and GITEE_MIRROR_TOKEN are required")
     targets = parse_targets(os.environ.get("GITEE_MIRROR_TARGETS"))
-    mirror_targets(github_token, gitee_token, tag, targets)
+    mirror_targets(github_token, gitee_token, tag, targets,
+                   env_flag("REPLACE_EXISTING"), env_flag("DRY_RUN"))
 
 
 if __name__ == "__main__":
