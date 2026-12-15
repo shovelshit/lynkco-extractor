@@ -135,5 +135,100 @@ class MirrorTests(unittest.TestCase):
             module.parse_sums(b"0" * 64 + b"  same\n" + b"0" * 64 + b"  same\n")
 
 
+class MultiTargetTests(unittest.TestCase):
+    def test_defaults_override_and_reject_invalid_targets(self):
+        self.assertEqual(module.parse_targets(), (
+            ('shovelshit', 'lynkco-extractor'), ('aka-ljf', 'lynkco-extractor-releases')))
+        self.assertEqual(module.parse_targets(' team/new , user/old '),
+                         (('team', 'new'), ('user', 'old')))
+        for value in ('', 'a/b,', 'a/b,a/b', 'https://gitee.com/a/b', '../b', 'a/..', 'a/.', 'a/b?token=x'):
+            with self.subTest(value=value), self.assertRaises(module.MirrorError):
+                module.parse_targets(value)
+
+    def test_both_targets_receive_nine_assets_and_stable_manifest(self):
+        clients = []
+        def factory(gh, token, target):
+            client = FakeClient()
+            client.require_master = lambda: None
+            client.manifests = []
+            client.publish_stable_manifest = client.manifests.append
+            clients.append((target, client))
+            return client
+        with patch.object(module, 'Mirror', side_effect=factory):
+            results = module.mirror_targets('gh', 'token', 'v0.2.6', module.DEFAULT_TARGETS)
+        self.assertEqual([target for target, _ in results], list(module.DEFAULT_TARGETS))
+        for target, client in clients:
+            self.assertEqual(set(client.attachments), module.EXPECTED)
+            self.assertEqual(client.uploads, 9)
+            self.assertEqual(client.promotions, 1)
+            self.assertEqual(client.manifests, ['v0.2.6'])
+
+    def test_first_failure_still_attempts_legacy_and_exits_unsuccessfully(self):
+        clients = []
+        def factory(gh, token, target):
+            client = FakeClient()
+            def require_master():
+                if target == module.DEFAULT_TARGETS[0]:
+                    raise module.MirrorError('initialize master')
+            client.require_master = require_master
+            client.publish_stable_manifest = lambda tag: None
+            clients.append(client)
+            return client
+        with patch.object(module, 'Mirror', side_effect=factory):
+            with self.assertRaisesRegex(module.MirrorError, 'shovelshit/lynkco-extractor: initialize master'):
+                module.mirror_targets('gh', 'token', 'v0.2.6', module.DEFAULT_TARGETS)
+        self.assertEqual(clients[0].uploads, 0)
+        self.assertEqual(clients[1].uploads, 9)
+
+    def test_urls_are_scoped_to_each_target(self):
+        for target in module.DEFAULT_TARGETS:
+            client = module.Mirror('gh', 'token', target)
+            self.assertEqual(client.gitee_url(''),
+                'https://gitee.com/api/v5/repos/' + '/'.join(target) + '/releases')
+
+    def test_missing_master_has_actionable_error_and_no_writes(self):
+        client = module.Mirror('gh', 'token')
+        with patch.object(client, 'request', return_value=None) as request:
+            with self.assertRaisesRegex(module.MirrorError, 'initialize master.*no release or manifest'):
+                client.require_master()
+        self.assertEqual(request.call_count, 1)
+        self.assertIn('/shovelshit/lynkco-extractor/branches/master?', request.call_args.args[0])
+        self.assertNotIn('method', request.call_args.kwargs)
+
+    def test_stable_manifest_create_update_and_noop_for_each_target(self):
+        for target in module.DEFAULT_TARGETS:
+            for state in ('absent', 'different', 'same'):
+                with self.subTest(target=target, state=state):
+                    client = module.Mirror('gh', 'token', target)
+                    source = FakeClient()
+                    encoded = module.base64.b64encode(source.bytes['lynkco-update.json']).decode()
+                    existing = None if state == 'absent' else {
+                        'sha': 'old-sha', 'content': encoded if state == 'same' else 'old'}
+                    responses = [source.source, existing] + ([] if state == 'same' else [{'content': {}}])
+                    def download(url, path):
+                        Path(path).write_bytes(source.bytes['lynkco-update.json'])
+                    with patch.object(client, 'request', side_effect=responses) as request, \
+                         patch.object(client, 'download', side_effect=download) as get:
+                        client.publish_stable_manifest(source.tag)
+                    self.assertIn('/' + '/'.join(target) + '/contents/lynkco-update.json?',
+                                  request.call_args_list[1].args[0])
+                    if state == 'same':
+                        self.assertEqual(request.call_count, 2)
+                        continue
+                    write = request.call_args_list[2]
+                    self.assertEqual(write.kwargs['method'], 'POST' if state == 'absent' else 'PUT')
+                    self.assertEqual(write.kwargs['fields']['branch'], 'master')
+                    self.assertEqual(write.kwargs['fields']['content'], encoded)
+                    self.assertEqual(write.kwargs['fields'].get('sha'), None if state == 'absent' else 'old-sha')
+                    self.assertEqual(get.call_args.args[0],
+                        'https://gitee.com/' + '/'.join(target) + '/raw/master/lynkco-update.json')
+
+    def test_old_tag_does_not_replace_latest_manifest(self):
+        client = module.Mirror('gh', 'token')
+        with patch.object(client, 'request', return_value={'tag_name': 'v1.0.0'}) as request:
+            client.publish_stable_manifest('v0.2.6')
+        self.assertEqual(request.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

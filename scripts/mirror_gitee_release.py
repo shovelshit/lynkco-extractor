@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mirror one verified, stable GitHub release to a Gitee release.
+"""Mirror one verified, stable GitHub release to each configured Gitee repository.
 
 Only a complete, download-verified Gitee release is promoted from prerelease.
 Credentials are read from the environment and never included in diagnostics.
@@ -20,8 +20,7 @@ import uuid
 from pathlib import Path
 
 SOURCE = "shovelshit/lynkco-extractor"
-DEST_OWNER = "aka-ljf"
-DEST_REPO = "lynkco-extractor-releases"
+DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"), ("aka-ljf", "lynkco-extractor-releases"))
 EXPECTED = frozenset({
     "lynkco-gui-windows-amd64.exe",
     "lynkco-gui-windows-amd64.zip",
@@ -83,7 +82,8 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Mirror:
-    def __init__(self, github_token, gitee_token):
+    def __init__(self, github_token, gitee_token, target=DEFAULT_TARGETS[0]):
+        self.owner, self.repo = target
         self.github_token = github_token
         self.gitee_token = gitee_token
         self.opener = urllib.request.build_opener(SafeRedirect())
@@ -124,7 +124,7 @@ class Mirror:
             if sha256(manifest) != digest:
                 raise MirrorError("Current manifest GitHub checksum mismatch")
             encoded = base64.b64encode(manifest.read_bytes()).decode("ascii")
-        path = f"https://gitee.com/api/v5/repos/{DEST_OWNER}/{DEST_REPO}/contents/lynkco-update.json"
+        path = f"https://gitee.com/api/v5/repos/{self.owner}/{self.repo}/contents/lynkco-update.json"
         query = urllib.parse.urlencode({"access_token": self.gitee_token, "ref": "master"})
         existing = self.request(f"{path}?{query}")
         if existing and "".join(existing.get("content", "").split()) == encoded:
@@ -135,7 +135,7 @@ class Mirror:
             fields["sha"] = existing["sha"]
         if not self.request(path, method="PUT" if existing else "POST", fields=fields):
             raise MirrorError("Gitee stable manifest write was not confirmed")
-        raw = f"https://gitee.com/{DEST_OWNER}/{DEST_REPO}/raw/master/lynkco-update.json"
+        raw = f"https://gitee.com/{self.owner}/{self.repo}/raw/master/lynkco-update.json"
         with tempfile.TemporaryDirectory(prefix="lynkco-current-check-") as directory:
             path = Path(directory) / "lynkco-update.json"
             for attempt in range(6):
@@ -147,8 +147,21 @@ class Mirror:
                     time.sleep(5)
         raise MirrorError("Gitee stable manifest checksum mismatch")
 
+    def require_master(self):
+        # Contents POST accepts an optional branch; it does not document creation
+        # of a missing branch. Do not guess or overwrite another default branch.
+        query = urllib.parse.urlencode({"access_token": self.gitee_token})
+        branch = self.request(
+            f"https://gitee.com/api/v5/repos/{self.owner}/{self.repo}/branches/master?{query}")
+        if not branch:
+            raise MirrorError(
+                "master branch unavailable (repository may be empty or inaccessible); "
+                "initialize master with a README in Gitee, or create master from the intended "
+                "existing branch, verify token repository/groups permissions, then retry; "
+                "no release or manifest was written to this target")
+
     def gitee_url(self, suffix):
-        return f"https://gitee.com/api/v5/repos/{DEST_OWNER}/{DEST_REPO}/releases{suffix}"
+        return f"https://gitee.com/api/v5/repos/{self.owner}/{self.repo}/releases{suffix}"
 
     def gitee_release(self, tag):
         quoted = urllib.parse.quote(tag, safe="")
@@ -328,16 +341,52 @@ def mirror(client, tag):
     return release_id
 
 
+def parse_targets(value=None):
+    """GITEE_MIRROR_TARGETS is a comma-separated owner/repo list."""
+    if value is None:
+        return DEFAULT_TARGETS
+    targets = []
+    for item in value.split(","):
+        item = item.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", item) or item.split("/")[-1] in (".", ".."):
+            raise MirrorError("GITEE_MIRROR_TARGETS must be a comma-separated owner/repo list")
+        target = tuple(item.split("/"))
+        if target in targets:
+            raise MirrorError("GITEE_MIRROR_TARGETS contains a duplicate target")
+        targets.append(target)
+    return tuple(targets)
+
+
+def mirror_targets(github_token, gitee_token, tag, targets):
+    failures = []
+    results = []
+    for target in targets:
+        label = "/".join(target)
+        client = Mirror(github_token, gitee_token, target)
+        try:
+            client.require_master()
+            release_id = mirror(client, tag)
+            client.publish_stable_manifest(tag)
+        except MirrorError as error:
+            # Still attempt the legacy target so old clients are not stranded
+            # when the new organization's permissions/bootstrap are incomplete.
+            failures.append(f"{label}: {error}")
+            continue
+        results.append((target, release_id))
+        print(f"Verified Gitee release {label} {tag} (id {release_id})", flush=True)
+    if failures:
+        raise MirrorError("; ".join(failures))
+    return results
+
+
 def main():
     tag = os.environ.get("RELEASE_TAG", "")
     github_token = os.environ.get("GH_TOKEN", "")
     gitee_token = os.environ.get("GITEE_MIRROR_TOKEN", "")
     if not github_token or not gitee_token:
         raise MirrorError("GH_TOKEN and GITEE_MIRROR_TOKEN are required")
-    client = Mirror(github_token, gitee_token)
-    release_id = mirror(client, tag)
-    client.publish_stable_manifest(tag)
-    print(f"Verified Gitee release {tag} (id {release_id})")
+    targets = parse_targets(os.environ.get("GITEE_MIRROR_TARGETS"))
+    mirror_targets(github_token, gitee_token, tag, targets)
 
 
 if __name__ == "__main__":
