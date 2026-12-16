@@ -436,6 +436,71 @@ class ApiTests(unittest.TestCase):
                     client.publish_stable_manifest(source.tag, prepared)
 
 
+class BranchDiagnosticsTests(unittest.TestCase):
+    def test_branch_404_is_explicit_but_optional_resource_lookup_still_returns_none(self):
+        import urllib.error
+        secret = 'SYNTHETIC-SECRET-NOT-REAL'
+        client = module.Mirror(secret, secret)
+        error = urllib.error.HTTPError('https://gitee.test/?access_token=' + secret,
+                                       404, secret, {}, None)
+        with patch.object(client.opener, 'open', side_effect=error) as opened:
+            self.assertIsNone(client.request('https://gitee.test/optional-resource'))
+            with self.assertRaises(module.MirrorError) as raised:
+                client.require_master()
+        message = str(raised.exception)
+        self.assertIn('shovelshit/lynkco-extractor', message)
+        self.assertIn('HTTP 404', message)
+        self.assertIn('cannot distinguish', message)
+        self.assertIn('no release or manifest was written', message)
+        self.assertNotIn(secret, message)
+        self.assertTrue(all(call.args[0].method == 'GET' for call in opened.call_args_list))
+
+    def test_auth_transient_and_empty_responses_remain_distinct_and_fail_closed(self):
+        import urllib.error
+        secret = 'SYNTHETIC-SECRET-NOT-REAL'
+        client = module.Mirror(secret, secret)
+        for code in (401, 403, 429, 503):
+            with self.subTest(code=code), patch.object(client.opener, 'open', side_effect=
+                    urllib.error.HTTPError('https://gitee.test/?access_token=' + secret,
+                                           code, secret, {}, None)):
+                with self.assertRaisesRegex(module.MirrorError, f'HTTP {code}') as raised:
+                    client.require_master()
+                self.assertNotIn(secret, str(raised.exception))
+        error = module.http.client.IncompleteRead(secret.encode(), 100)
+        with patch.object(client.opener, 'open', return_value=TransportInterruptionTests.BrokenResponse(error)):
+            with self.assertRaisesRegex(module.MirrorError, 'IncompleteRead') as raised:
+                client.require_master()
+            self.assertNotIn(secret, str(raised.exception))
+        with patch.object(client, 'request', return_value=None) as request:
+            with self.assertRaisesRegex(module.MirrorError, 'master branch check returned an empty response') as raised:
+                client.require_master()
+            self.assertNotIn('HTTP 404', str(raised.exception))
+            self.assertFalse(request.call_args.kwargs['not_found_ok'])
+
+    def test_failed_branch_check_never_reaches_release_or_manifest_and_other_target_still_checked(self):
+        import urllib.error
+        wire = module.Mirror('synthetic', 'synthetic')
+        clients = [FakeClient(), FakeClient()]
+        for client in clients:
+            client.require_master = wire.require_master
+            client.publish_stable_manifest = lambda *args, **kwargs: self.fail('manifest reached')
+            client.gitee_release = lambda tag: self.fail('release lookup reached')
+        with patch.object(wire.opener, 'open', side_effect=
+                urllib.error.HTTPError('https://gitee.test/branch', 404, 'not found', {}, None)) as opened, \
+             patch.object(module, 'Mirror', side_effect=clients):
+            with self.assertRaises(module.MirrorError) as raised:
+                module.mirror_targets('synthetic', 'synthetic', clients[0].tag,
+                                      module.DEFAULT_TARGETS, replace_existing=True, dry_run=False)
+        self.assertIn('shovelshit/lynkco-extractor', str(raised.exception))
+        self.assertIn('aka-ljf/lynkco-extractor-releases', str(raised.exception))
+        self.assertEqual(opened.call_count, 2)
+        self.assertTrue(all(call.args[0].method == 'GET' for call in opened.call_args_list))
+        for client in clients:
+            self.assertEqual(client.uploads, 0)
+            self.assertEqual(client.deletions, [])
+            self.assertEqual(client.promotions, 0)
+
+
 class MultiTargetTests(unittest.TestCase):
     def test_defaults_override_and_reject_invalid_targets(self):
         self.assertEqual(module.parse_targets(), (
@@ -517,7 +582,7 @@ class MultiTargetTests(unittest.TestCase):
     def test_missing_master_has_actionable_error_and_no_writes(self):
         client = module.Mirror('gh', 'token')
         with patch.object(client, 'request', return_value=None) as request:
-            with self.assertRaisesRegex(module.MirrorError, 'initialize master.*no release or manifest'):
+            with self.assertRaisesRegex(module.MirrorError, 'empty response.*no release or manifest'):
                 client.require_master()
         self.assertEqual(request.call_count, 1)
         self.assertIn('/shovelshit/lynkco-extractor/branches/master?', request.call_args.args[0])

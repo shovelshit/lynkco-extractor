@@ -92,7 +92,7 @@ class Mirror:
         self.gitee_token = gitee_token
         self.opener = urllib.request.build_opener(SafeRedirect())
 
-    def request(self, url, *, method="GET", fields=None, token=None, accept=None):
+    def request(self, url, *, method="GET", fields=None, token=None, accept=None, not_found_ok=True):
         headers = {"User-Agent": "lynkco-release-mirror/1", "Accept": accept or "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
@@ -104,7 +104,7 @@ class Mirror:
             with self.opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
                 return True if response.status == 204 else json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            if exc.code == 404 and not_found_ok:
                 return None
             raise MirrorError(f"{method} request failed with HTTP {exc.code}") from None
         except (*TRANSPORT_ERRORS, ValueError) as exc:
@@ -169,13 +169,22 @@ class Mirror:
         # Contents POST accepts an optional branch; it does not document creation
         # of a missing branch. Do not guess or overwrite another default branch.
         query = urllib.parse.urlencode({"access_token": self.gitee_token})
-        branch = self.request(
-            f"https://gitee.com/api/v5/repos/{self.owner}/{self.repo}/branches/master?{query}")
+        label = f"{self.owner}/{self.repo}"
+        try:
+            branch = self.request(
+                f"https://gitee.com/api/v5/repos/{label}/branches/master?{query}", not_found_ok=False)
+        except MirrorError as error:
+            ambiguity = ("HTTP 404 alone cannot distinguish a missing branch/repository from hidden access; "
+                         if str(error) == "GET request failed with HTTP 404" else "")
+            raise MirrorError(
+                f"master branch check failed for {label}: {error}; {ambiguity}"
+                "verify repository/branch existence and token permissions before retrying; "
+                "no release or manifest was written to this target") from None
         if not branch:
             raise MirrorError(
-                "master branch unavailable (repository may be empty or inaccessible); "
-                "initialize master with a README in Gitee, or create master from the intended "
-                "existing branch, verify token repository/groups permissions, then retry; "
+                f"master branch check returned an empty response for {label}; "
+                "branch availability is unconfirmed; verify the API response and "
+                "repository/token access before retrying; "
                 "no release or manifest was written to this target")
 
     def gitee_url(self, suffix):
