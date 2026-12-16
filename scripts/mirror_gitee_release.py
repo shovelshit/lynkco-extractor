@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mirror one verified, stable GitHub release to each configured Gitee repository.
+"""Mirror one verified, stable GitHub release to the configured Gitee repository.
 
 Only a complete, download-verified Gitee release is promoted from prerelease.
 Credentials are read from the environment and never included in diagnostics.
@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 SOURCE = "shovelshit/lynkco-extractor"
-DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"), ("aka-ljf", "lynkco-extractor-releases"))
+DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"),)
 EXPECTED = frozenset({
     "lynkco-gui-windows-amd64.exe",
     "lynkco-gui-windows-amd64.zip",
@@ -288,7 +288,7 @@ class Mirror:
                 '\r', '\\r').replace('\n', '\\n') + '"'
         config = 'form-string = ' + quote_config('access_token=' + self.gitee_token) + '\n'
         command = ['curl', '--disable', '--proto', '=https',
-                   '--progress-bar',
+                   '--http1.1', '--header', 'Expect:', '--progress-bar',
                    '--connect-timeout', str(UPLOAD_CONNECT_SECONDS),
                    '--max-time', str(UPLOAD_TOTAL_SECONDS), '--config', '-',
                    '--form', f'file=@"{Path(path).resolve()}";filename="{name}"',
@@ -634,7 +634,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
     failures = []
     results = []
     with tempfile.TemporaryDirectory(prefix="lynkco-source-") as directory:
-        # Both targets must use one verified GitHub snapshot, even on partial failure.
+        # Configured targets share one verified GitHub snapshot, even on partial failure.
         first = Mirror(github_token, gitee_token, targets[0])
         prepared = prepare_source(first, tag, directory)
         verified_clients = []
@@ -652,7 +652,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
             results.append((target, release_id))
             verified_clients.append((label, client))
             print(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
-        # Do not advance either raw feed if any release failed verification.
+        # Do not advance a raw feed if any release failed verification.
         if not failures or dry_run:
             for label, client in verified_clients:
                 try:

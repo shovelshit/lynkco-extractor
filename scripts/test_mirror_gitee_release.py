@@ -8,6 +8,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import mirror_gitee_release as module
 
+# Explicit synthetic targets retain optional multi-target regression coverage.
+TEST_TARGETS = (('shovelshit', 'lynkco-extractor'), ('test-team', 'mirror-fixture'))
+
 
 class FakeClient:
     def __init__(self):
@@ -319,7 +322,7 @@ class TransportInterruptionTests(unittest.TestCase):
              contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), \
              patch.object(module.time, 'sleep'), patch.object(module, 'Mirror', side_effect=clients):
             try:
-                module.mirror_targets(secret, secret, first.tag, module.DEFAULT_TARGETS,
+                module.mirror_targets(secret, secret, first.tag, TEST_TARGETS,
                                       replace_existing=True)
             except module.MirrorError as error:
                 failure = error
@@ -346,7 +349,7 @@ class TransportInterruptionTests(unittest.TestCase):
         first.gitee_release = lookup
         with patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')), \
              contextlib.redirect_stdout(output), patch.object(module, 'Mirror', side_effect=clients):
-            module.mirror_targets(secret, secret, first.tag, module.DEFAULT_TARGETS,
+            module.mirror_targets(secret, secret, first.tag, TEST_TARGETS,
                                   replace_existing=True)
         self.assertEqual(first.attachments, first.bytes)
         self.assertEqual(first.uploads, 1 if accepted or unknown else 2)
@@ -432,6 +435,9 @@ class BoundedUploadTests(unittest.TestCase):
             self.assertNotIn(secret, output.getvalue() + str(failure))
             self.assertIn('--connect-timeout', args)
             self.assertIn('--max-time', args)
+            self.assertIn('--http1.1', args)
+            self.assertTrue(any(args[i:i + 2] == ['--header', 'Expect:']
+                                for i in range(len(args) - 1)))
             self.assertEqual(args[1], '--disable')
             self.assertIn(secret.encode(), process.communicate.call_args_list[0].kwargs['input'])
             self.assertNotIn('--location', args)
@@ -522,7 +528,7 @@ class BoundedUploadTests(unittest.TestCase):
         with patch.object(clients[0], 'upload', side_effect=module.MirrorError('one asset rejected')), \
              patch.object(module, 'Mirror', side_effect=clients):
             with self.assertRaisesRegex(module.MirrorError, 'one asset rejected'):
-                module.mirror_targets('synthetic', 'synthetic', clients[0].tag, module.DEFAULT_TARGETS)
+                module.mirror_targets('synthetic', 'synthetic', clients[0].tag, TEST_TARGETS)
         self.assertEqual(clients[0].promotions, 0)
         self.assertEqual(clients[1].uploads, 9)
         self.assertEqual(clients[1].promotions, 1)
@@ -654,9 +660,9 @@ class BranchDiagnosticsTests(unittest.TestCase):
              patch.object(module, 'Mirror', side_effect=clients):
             with self.assertRaises(module.MirrorError) as raised:
                 module.mirror_targets('synthetic', 'synthetic', clients[0].tag,
-                                      module.DEFAULT_TARGETS, replace_existing=True, dry_run=False)
+                                      TEST_TARGETS, replace_existing=True, dry_run=False)
         self.assertIn('shovelshit/lynkco-extractor', str(raised.exception))
-        self.assertIn('aka-ljf/lynkco-extractor-releases', str(raised.exception))
+        self.assertIn('test-team/mirror-fixture', str(raised.exception))
         self.assertEqual(opened.call_count, 2)
         self.assertTrue(all(call.args[0].method == 'GET' for call in opened.call_args_list))
         for client in clients:
@@ -667,15 +673,15 @@ class BranchDiagnosticsTests(unittest.TestCase):
 
 class MultiTargetTests(unittest.TestCase):
     def test_defaults_override_and_reject_invalid_targets(self):
-        self.assertEqual(module.parse_targets(), (
-            ('shovelshit', 'lynkco-extractor'), ('aka-ljf', 'lynkco-extractor-releases')))
+        self.assertEqual(module.DEFAULT_TARGETS, (('shovelshit', 'lynkco-extractor'),))
+        self.assertEqual(module.parse_targets(), module.DEFAULT_TARGETS)
         self.assertEqual(module.parse_targets(' team/new , user/old '),
                          (('team', 'new'), ('user', 'old')))
         for value in ('', 'a/b,', 'a/b,a/b', 'https://gitee.com/a/b', '../b', 'a/..', 'a/.', 'a/b?token=x'):
             with self.subTest(value=value), self.assertRaises(module.MirrorError):
                 module.parse_targets(value)
 
-    def test_both_targets_receive_nine_assets_and_stable_manifest(self):
+    def test_default_target_receives_nine_assets_and_stable_manifest(self):
         clients = []
         def factory(gh, token, target):
             client = FakeClient()
@@ -687,18 +693,19 @@ class MultiTargetTests(unittest.TestCase):
         with patch.object(module, 'Mirror', side_effect=factory):
             results = module.mirror_targets('gh', 'token', 'v0.2.6', module.DEFAULT_TARGETS)
         self.assertEqual([target for target, _ in results], list(module.DEFAULT_TARGETS))
+        self.assertEqual(len(clients), 1)
         for target, client in clients:
             self.assertEqual(set(client.attachments), module.EXPECTED)
             self.assertEqual(client.uploads, 9)
             self.assertEqual(client.promotions, 1)
             self.assertEqual(client.manifests, ['v0.2.6'])
 
-    def test_first_failure_still_attempts_legacy_and_exits_unsuccessfully(self):
+    def test_first_failure_still_attempts_other_target_and_exits_unsuccessfully(self):
         clients = []
         def factory(gh, token, target):
             client = FakeClient()
             def require_master():
-                if target == module.DEFAULT_TARGETS[0]:
+                if target == TEST_TARGETS[0]:
                     raise module.MirrorError('initialize master')
             client.require_master = require_master
             client.publish_stable_manifest = lambda tag, prepared, **kwargs: None
@@ -706,7 +713,7 @@ class MultiTargetTests(unittest.TestCase):
             return client
         with patch.object(module, 'Mirror', side_effect=factory):
             with self.assertRaisesRegex(module.MirrorError, 'shovelshit/lynkco-extractor: initialize master'):
-                module.mirror_targets('gh', 'token', 'v0.2.6', module.DEFAULT_TARGETS)
+                module.mirror_targets('gh', 'token', 'v0.2.6', TEST_TARGETS)
         self.assertEqual(clients[0].uploads, 0)
         self.assertEqual(clients[1].uploads, 9)
 
@@ -720,7 +727,7 @@ class MultiTargetTests(unittest.TestCase):
                 promote = client.promote_release
                 def promotion(*args):
                     events.append('release:' + target[0])
-                    if fail and target == module.DEFAULT_TARGETS[1]:
+                    if fail and target == TEST_TARGETS[1]:
                         raise module.MirrorError('synthetic second failure')
                     promote(*args)
                 client.promote_release = promotion
@@ -730,15 +737,15 @@ class MultiTargetTests(unittest.TestCase):
             with patch.object(module, 'Mirror', side_effect=factory):
                 if fail:
                     with self.assertRaisesRegex(module.MirrorError, 'synthetic second failure'):
-                        module.mirror_targets('gh', 'synthetic', 'v0.2.6', module.DEFAULT_TARGETS)
+                        module.mirror_targets('gh', 'synthetic', 'v0.2.6', TEST_TARGETS)
                     self.assertTrue(all(not event.startswith('raw:') for event in events))
                 else:
-                    module.mirror_targets('gh', 'synthetic', 'v0.2.6', module.DEFAULT_TARGETS)
-                    self.assertEqual(events, ['release:shovelshit', 'release:aka-ljf',
-                                              'raw:shovelshit', 'raw:aka-ljf'])
+                    module.mirror_targets('gh', 'synthetic', 'v0.2.6', TEST_TARGETS)
+                    self.assertEqual(events, ['release:shovelshit', 'release:test-team',
+                                              'raw:shovelshit', 'raw:test-team'])
 
     def test_urls_are_scoped_to_each_target(self):
-        for target in module.DEFAULT_TARGETS:
+        for target in TEST_TARGETS:
             client = module.Mirror('gh', 'token', target)
             self.assertEqual(client.gitee_url(''),
                 'https://gitee.com/api/v5/repos/' + '/'.join(target) + '/releases')
@@ -753,7 +760,7 @@ class MultiTargetTests(unittest.TestCase):
         self.assertNotIn('method', request.call_args.kwargs)
 
     def test_stable_manifest_create_update_and_noop_for_each_target(self):
-        for target in module.DEFAULT_TARGETS:
+        for target in TEST_TARGETS:
             for state in ('absent', 'different', 'same'):
                 with self.subTest(target=target, state=state):
                     client = module.Mirror('gh', 'token', target)

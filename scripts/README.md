@@ -1,8 +1,8 @@
 # Gitee release mirror
 
 `mirror_gitee_release.py` mirrors one complete, published stable GitHub release
-from `shovelshit/lynkco-extractor` to both Gitee repositories, in order:
-`shovelshit/lynkco-extractor` and `aka-ljf/lynkco-extractor-releases`.
+from `shovelshit/lynkco-extractor` to the single Gitee repository
+`shovelshit/lynkco-extractor`.
 Only the nine exact names in `EXPECTED` are managed. Other attachments and other
 versions are never deleted. Use Actions for releases and repairs, not browser uploads.
 
@@ -13,7 +13,7 @@ as `${{ secrets.GITEE_MIRROR_TOKEN }}` by `.github/workflows/gitee-release-mirro
 Do not put its value in workflow files, inputs, shell commands, logs or artifacts.
 `GH_TOKEN` comes from `${{ github.token }}` with `contents: read`. This change does
 not read, export or rotate the Gitee secret. The token needs write permissions for
-both Gitee repositories (including organization permissions).
+this Gitee repository (including organization permissions).
 
 For a **new version**, first finish uploading all nine GitHub assets, including
 `lynkco-update.json` and `SHA256SUMS.txt`, to a draft release; then publish it as a
@@ -44,7 +44,7 @@ without deleting/recreating the release or changing its stable status.
 
 ## Integrity, replacement and recovery
 
-Both targets use one locally downloaded GitHub snapshot: nine GitHub SHA256
+The target uses one locally downloaded GitHub snapshot: nine GitHub SHA256
 metadata digests plus the exact eight-entry `SHA256SUMS.txt` are verified before
 writes. The script rechecks source asset identity (including IDs and timestamps)
 after download, before changes, and before promotion/feed updates. An in-progress
@@ -66,7 +66,7 @@ exist only on the runner for this run, and are not exported as artifacts.
 Response-read interruptions (including `http.client.IncompleteRead`, other HTTP
 protocol failures and I/O errors) fail closed for API/download operations.
 Uploads use streaming curl multipart instead of building the complete payload in
-memory. Every transfer has a 30-second connection limit, a 600-second overall
+memory, forces HTTP/1.1 and disables `Expect: 100-continue`. Every transfer has a 30-second connection limit, a 600-second overall
 limit, and a process watchdog with five seconds of cleanup allowance. A heartbeat
 prints the target, filename and elapsed seconds every 15 seconds; response logs
 include HTTP status and elapsed time. Credentials pass through stdin only, never
@@ -84,17 +84,17 @@ hash decide the outcome: matching new bytes are accepted without reupload or
 rollback; confirmed missing bytes trigger restoration of the old attachment rather
 than another new-file attempt. Unknown remote state stops writes and fails the run,
 without deleting or blindly overwriting anything. A failed release stage never
-advances either raw feed; rerun after the transport is healthy to finish repair.
+advances the raw feed; rerun after the transport is healthy to finish repair.
 
 Each target's nine final attachments are freshly enumerated and fully downloaded
-and hashed before promotion. Only after **both** release targets pass does the
-script attempt the two root `lynkco-update.json` feeds, using the same verified
+and hashed before promotion. Only after release verification passes does the
+script attempt the root `lynkco-update.json` feed, using the same verified
 manifest bytes. It checks GitHub latest before writing, uses Gitee contents SHA
 for updates, and verifies public raw bytes even when contents already match.
 Rerunning an old tag skips raw updates, preventing an old-version repair from
 replacing the latest feed. Raw caching is retried boundedly; a mismatch fails the
-run and must not be called success. A partial second-feed failure is repaired by
-rerunning; matching releases/feeds do not need reuploading.
+run and must not be called success. A feed failure is repaired by rerunning;
+matching releases/feeds do not need reuploading.
 
 The workflow retains one global concurrency group for **all tags and targets**,
 with `cancel-in-progress: false`. Do not cancel a run during replacement; do not
@@ -114,7 +114,7 @@ Checked against the live [Gitee Open API 5.4.93 spec](https://gitee.com/api/v5/s
   deletes one attachment and returns 204. There is no documented rename, replace
   transaction, compare-and-delete, or atomic multi-asset/multi-repository operation.
 - Contents POST creates a file on existing `master`; PUT requires the blob SHA.
-  Empty repository initialization is not promised. Both targets must already have
+  Empty repository initialization is not promised. The target must already have
   a `master` branch; missing/inaccessible branches fail before writes there.
 
 Consequently, replacement has a per-file download availability gap and may expose
@@ -122,7 +122,7 @@ mixed old/new release attachments while running. Temporary recovery is best effo
 not a transaction or durable backup. Process termination can leave one missing file;
 a rerun restores from GitHub. The workflow lock only coordinates this workflow;
 external writers and a new GitHub latest published between the final check and the
-Gitee write cannot be atomically excluded. Two feeds cannot switch simultaneously.
+Gitee write cannot be atomically excluded.
 This implementation has not performed destructive tests on production Gitee assets;
 API permission, quota, CDN latency and real workflow success remain live checks.
 
@@ -149,14 +149,14 @@ HTTP success without persistence, retry and resume after partial completion.
 
 After independent testing, acceptance and an authorized workflow publication,
 first dispatch with `dry_run=true` against an existing complete stable tag; inspect
-both target plans and raw diagnostics. This does not verify write permissions or
+the target plan and raw diagnostics. This does not verify write permissions or
 replacement behavior. Next use a fully synchronized tag with
 `replace_existing=false,dry_run=false`: it should verify all nine attachments and
-both raw files without uploading or deleting (a mismatched latest raw may still be
+the raw file without uploading or deleting (a mismatched latest raw may still be
 repaired, so inspect preflight first). For real replacement behavior, use separately
 authorized disposable Gitee repositories and synthetic releases, never delete or
 corrupt production assets for testing. Production success requires observing the
-Action's final success plus both targets' attachment SHA256 and raw verification
+Action's final success plus the target's attachment SHA256 and raw verification
 messages; local tests alone are not production acceptance.
 
 For isolated test repositories only, `GITEE_MIRROR_TARGETS=owner/repo,other/repo`
