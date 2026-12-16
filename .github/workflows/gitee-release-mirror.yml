@@ -43,9 +43,14 @@ jobs:
           python-version: '3.12'
       - name: Verify and mirror release assets
         env:
+          PYTHONUNBUFFERED: '1'
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           REPLACE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_existing || false }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
           GH_TOKEN: ${{ github.token }}
           GITEE_MIRROR_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
-        run: python3 scripts/mirror_gitee_release.py
+        # curl is provided by ubuntu-latest; fail explicitly if unavailable.
+        # Keep the original nonzero exit status; never pipe through a log filter.
+        run: |
+          command -v curl
+          python3 -u scripts/mirror_gitee_release.py
