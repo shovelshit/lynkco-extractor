@@ -135,7 +135,137 @@ class ParallelUploadTests(unittest.TestCase):
                 self.assertEqual(set(started), module.EXPECTED)
                 self.assertEqual(set(finished), module.EXPECTED)
                 self.assertEqual(len(set(check_dirs)), 9)
-                self.assertEqual(len({id(worker) for worker in clients}), 9)
+                self.assertEqual(len({id(worker) for worker in clients}), 18 if fail else 27)
+
+
+class ParallelDownloadTests(unittest.TestCase):
+    def test_all_download_stages_overlap_and_fail_closed(self):
+        from unittest.mock import Mock
+        for stage in ('source', 'preflight', 'final'):
+            for fail in (False, True):
+                with self.subTest(stage=stage, fail=fail):
+                    client = FakeClient()
+                    if stage != 'source':
+                        client.create_release(client.tag, client.source)
+                        client.attachments = dict(client.bytes)
+                    barrier = threading.Barrier(9, timeout=5)
+                    lock = threading.Lock()
+                    started, finished, workers = [], [], []
+                    download = client.download
+                    failed_name = sorted(module.EXPECTED)[0]
+
+                    class Worker:
+                        def __getattr__(self, name):
+                            return getattr(client, name)
+
+                        def download(self, url, path):
+                            current = ('source' if 'github.com' in url else
+                                       'preflight' if str(path).endswith('.gitee') else 'final')
+                            if current != stage:
+                                return download(url, path)
+                            if getattr(self, '_checked', False):
+                                raise module.MirrorError('synthetic preflight failure')
+                            self._checked = True
+                            name = url.rsplit('/', 1)[-1]
+                            with lock:
+                                started.append(name)
+                                workers.append(self)
+                            barrier.wait()
+                            try:
+                                if fail and name == failed_name:
+                                    if stage == 'preflight':
+                                        raise module.MirrorError('synthetic preflight failure')
+                                    Path(path).write_bytes(b'checksum mismatch')
+                                else:
+                                    download(url, path)
+                            finally:
+                                with lock:
+                                    finished.append(name)
+
+                    client.upload_client = Worker
+                    client.require_master = lambda: None
+                    client.publish_stable_manifest = Mock()
+                    with patch.object(module, 'Mirror', return_value=client), \
+                         patch.object(module.time, 'sleep'), \
+                         patch.dict(module.os.environ, {}, clear=True):
+                        if fail:
+                            with self.assertRaises(module.MirrorError):
+                                module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
+                            self.assertEqual(client.promotions, 0)
+                            self.assertEqual(client.uploads, 0)
+                            self.assertEqual(client.deletions, [])
+                            client.publish_stable_manifest.assert_not_called()
+                        else:
+                            module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
+                            self.assertEqual(client.promotions, 1)
+                            client.publish_stable_manifest.assert_called_once()
+                    self.assertEqual(set(started), module.EXPECTED)
+                    self.assertEqual(set(finished), module.EXPECTED)
+                    self.assertEqual(len({id(worker) for worker in workers}), 9)
+
+    def test_mirror_reuses_preflight_without_redownloading_old_bytes(self):
+        client = FakeClient()
+        client.create_release(client.tag, client.source)
+        client.attachments = {name: b'old-' + name.encode() for name in module.EXPECTED}
+        old_downloads = []
+        download = client.download
+
+        def tracked(url, path):
+            name = url.rsplit('/', 1)[-1]
+            if 'gitee.test' in url and client.attachments[name].startswith(b'old-'):
+                old_downloads.append((name, Path(path).suffix))
+            download(url, path)
+
+        with patch.object(client, 'download', side_effect=tracked):
+            module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(sorted(old_downloads), [(name, '.gitee') for name in sorted(module.EXPECTED)])
+        self.assertEqual(client.attachments, client.bytes)
+        self.assertEqual(len(client.deletions), 9)
+
+    def test_replacement_cache_identity_fallback_and_standalone_compatibility(self):
+        name = 'lynkco-update.json'
+        for mode in ('reuse', 'id_changed', 'url_changed', 'no_cache', 'missing_backup'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                client = FakeClient()
+                current = client.create_release(client.tag, client.source)
+                client.attachments[name] = b'current old bytes'
+                current = client.gitee_release(client.tag)
+                asset = current['assets'][0]
+                path = Path(directory) / name
+                path.write_bytes(client.bytes[name])
+                cached = Path(directory) / 'preflight'
+                cached.write_bytes(b'current old bytes' if mode == 'reuse' else b'stale old bytes')
+                cache = (asset['id'] + (1 if mode == 'id_changed' else 0),
+                         asset['browser_download_url'] + ('?stale' if mode == 'url_changed' else ''),
+                         cached, module.sha256(cached))
+                if mode == 'missing_backup':
+                    cached.unlink()
+                download = client.download
+                old_downloads = []
+
+                def tracked(url, target):
+                    if Path(target).name == 'backup':
+                        old_downloads.append(url)
+                    download(url, target)
+
+                # Force recovery too: it must restore the cached or freshly read old bytes.
+                upload = client.upload
+
+                def reject_new(release_id, filename, target):
+                    if Path(target).read_bytes() == client.bytes[name]:
+                        raise module.MirrorError('synthetic rejection')
+                    upload(release_id, filename, target)
+
+                with patch.object(client, 'download', side_effect=tracked), \
+                     patch.object(client, 'upload', side_effect=reject_new):
+                    args = (client, client.tag, 42, name, path, module.sha256(path), Path(directory) / 'backup')
+                    with self.assertRaisesRegex(module.MirrorError, 'previous bytes restored'):
+                        if mode == 'no_cache':
+                            module.replace_attachment(*args)
+                        else:
+                            module.replace_attachment(*args, preflight=cache)
+                self.assertEqual(len(old_downloads), 0 if mode == 'reuse' else 1)
+                self.assertEqual(client.attachments[name], b'current old bytes')
 
 
 class MirrorTests(unittest.TestCase):

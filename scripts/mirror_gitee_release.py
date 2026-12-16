@@ -493,7 +493,23 @@ def ensure_source_unchanged(client, tag, source):
         raise MirrorError("GitHub release changed during mirroring; rerun after uploads finish")
 
 
-def prepare_source(client, tag, directory):
+def parallel_assets(names, workers, operation, stage):
+    """Join all isolated asset workers and fail closed before the next stage."""
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(operation, name): name for name in names}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                future.result()
+            except Exception as error:
+                detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
+                failures.append(f"{futures[future]}: {detail}")
+    if failures:
+        raise MirrorError(f"Parallel {stage} failed: " + "; ".join(sorted(failures)))
+
+
+def prepare_source(client, tag, directory, upload_workers=None):
+    upload_workers = upload_worker_count() if upload_workers is None else upload_workers
     if not TAG.fullmatch(tag):
         raise MirrorError("Only canonical stable vX.Y.Z tags are supported")
     source = client.github_release(tag)
@@ -501,12 +517,15 @@ def prepare_source(client, tag, directory):
         raise MirrorError("GitHub stable published release is unavailable")
     assets = github_assets(source)
     paths = {name: Path(directory) / name for name in EXPECTED}
-    for name, (url, digest) in assets.items():
+    def download_source(name):
+        worker = client.upload_client()
+        url, digest = assets[name]
         log(f"Source asset {name}: downloading", flush=True)
-        client.download(url, paths[name])
+        worker.download(url, paths[name])
         if sha256(paths[name]) != digest:
             raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
         log(f"Source asset {name}: verified SHA256={digest}", flush=True)
+    parallel_assets(assets, upload_workers, download_source, "source downloads")
     sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
     for name, digest in sums.items():
         if sha256(paths[name]) != digest:
@@ -515,7 +534,7 @@ def prepare_source(client, tag, directory):
     return source, paths, assets
 
 
-def replace_attachment(client, tag, release_id, name, path, digest, backup):
+def replace_attachment(client, tag, release_id, name, path, digest, backup, preflight=None):
     # API offers DELETE + POST, not rename or a transactional replacement.
     # Re-read the ID and bytes immediately before touching just this attachment.
     current = client.gitee_release(tag)
@@ -526,11 +545,16 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup):
     if not url:
         upload_with_retry(client, tag, release_id, name, path, digest)
         return
-    download_gitee(client, url, backup, name)
-    old_digest = sha256(backup)
+    asset = next(asset for asset in current["assets"] if asset.get("name") == name)
+    if (preflight is not None and preflight[0] is not None and
+            (asset.get("id"), url) == preflight[:2] and Path(preflight[2]).is_file()):
+        # Preflight files live until every replacement/recovery worker has joined.
+        backup, old_digest = preflight[2:]
+    else:
+        download_gitee(client, url, backup, name)
+        old_digest = sha256(backup)
     if old_digest == digest:
         return
-    asset = next(asset for asset in current["assets"] if asset.get("name") == name)
     try:
         client.delete_attachment(release_id, asset.get("id"))
         remaining = client.gitee_release(tag)
@@ -575,19 +599,27 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup):
 def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
     upload_workers = upload_worker_count()
     with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
-        source, paths, assets = prepared or prepare_source(client, tag, directory)
+        source, paths, assets = prepared or prepare_source(client, tag, directory, upload_workers)
         destination = client.gitee_release(tag)
         # Preflight every managed existing attachment before any target mutation.
         attachments = release_attachments(destination or {})
-        conflicts = []
-        for name, url in attachments.items():
+        preflight = {}
+        preflight_lock = threading.Lock()
+
+        def check_existing(name):
+            worker = client.upload_client()
+            url = attachments[name]
             log(f"Asset {name}: checking existing SHA256", flush=True)
             checked = Path(directory) / (name + ".gitee")
-            download_gitee(client, url, checked, name)
-            if sha256(checked) != assets[name][1]:
-                conflicts.append(name)
-            else:
+            download_gitee(worker, url, checked, name)
+            old_digest = sha256(checked)
+            asset = next(asset for asset in destination["assets"] if asset.get("name") == name)
+            with preflight_lock:
+                preflight[name] = (asset.get("id"), url, checked, old_digest)
+            if old_digest == assets[name][1]:
                 log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
+        parallel_assets(attachments, upload_workers, check_existing, "preflight downloads")
+        conflicts = sorted(name for name in attachments if preflight[name][3] != assets[name][1])
         log(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
               f"add {len(EXPECTED - attachments.keys())}, replace {len(conflicts)}", flush=True)
         if conflicts and not replace_existing:
@@ -614,7 +646,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
                     log(f"Asset {name}: replacing conflicting attachment")
                     ensure_source_unchanged(worker, tag, source)
                     replace_attachment(worker, tag, release_id, name, path, assets[name][1],
-                                       Path(asset_directory) / (name + ".backup"))
+                                       Path(asset_directory) / (name + ".backup"), preflight[name])
                 else:
                     upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
 
@@ -639,12 +671,14 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         attachments = release_attachments(destination)
         if set(attachments) != EXPECTED:
             raise MirrorError("Gitee release attachment list is incomplete")
-        for name, url in attachments.items():
+        def verify_final(name):
+            worker = client.upload_client()
             checked = Path(directory) / (name + ".verified")
             log(f"Asset {name}: final SHA256 verification", flush=True)
-            download_gitee(client, url, checked, name)
+            download_gitee(worker, attachments[name], checked, name)
             if sha256(checked) != assets[name][1]:
                 raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
+        parallel_assets(attachments, upload_workers, verify_final, "final SHA256 verification")
         ensure_source_unchanged(client, tag, source)
         if destination.get("prerelease"):
             client.promote_release(release_id, tag, source)
