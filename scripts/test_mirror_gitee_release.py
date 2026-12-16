@@ -295,10 +295,13 @@ class TransportInterruptionTests(unittest.TestCase):
             if len(attempts) == 1:
                 if accepted:
                     upload(release_id, filename, path)
-                # Real multipart upload + real JSON response reading boundary.
-                # Put a synthetic secret in partial response bytes to catch leaks.
-                error = module.http.client.IncompleteRead(secret.encode(), 100)
-                with patch.object(wire.opener, 'open', return_value=self.BrokenResponse(error)):
+                # Lost curl response after the server may have committed bytes.
+                from unittest.mock import MagicMock
+                process = MagicMock()
+                process.__enter__.return_value = process
+                process.communicate.return_value = (secret.encode(), secret.encode())
+                process.returncode = 18  # CURLE_PARTIAL_FILE
+                with patch.object(module.subprocess, 'Popen', return_value=process):
                     return wire.upload(release_id, filename, path)
             return upload(release_id, filename, path)
         def uncertain_lookup(tag):
@@ -363,7 +366,7 @@ class TransportInterruptionTests(unittest.TestCase):
         client = module.Mirror(secret, secret)
         for error in (module.http.client.IncompleteRead(secret.encode(), 100),
                       module.http.client.BadStatusLine(secret), OSError(secret)):
-            for operation in ('request', 'download', 'upload'):
+            for operation in ('request', 'download'):
                 with self.subTest(error=type(error).__name__, operation=operation), \
                      tempfile.TemporaryDirectory() as directory, \
                      patch.object(client.opener, 'open', return_value=self.BrokenResponse(error)):
@@ -374,12 +377,151 @@ class TransportInterruptionTests(unittest.TestCase):
                             client.request('https://gitee.test/api')
                         elif operation == 'download':
                             client.download('https://gitee.test/asset', path)
-                        else:
-                            client.upload(42, 'asset', path)
                     self.assertNotIn(secret, str(raised.exception))
                     self.assertIn(type(error).__name__, str(raised.exception))
-                    if operation == 'upload':
-                        self.assertIsInstance(raised.exception, module.RetryableUpload)
+
+
+class BoundedUploadTests(unittest.TestCase):
+    def wire(self, outcomes, code=0, clock=None, alive=False):
+        import contextlib
+        import io
+        from unittest.mock import MagicMock
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.communicate.side_effect = outcomes
+        process.returncode = code
+        process.poll.return_value = None if alive else code
+        secret = 'SYNTHETIC-SECRET-NOT-REAL'
+        client = module.Mirror(secret, secret)
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(module.subprocess, 'Popen', return_value=process) as start, \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output), \
+             patch.object(module.time, 'monotonic', side_effect=clock) if clock else contextlib.nullcontext():
+            path = Path(directory) / 'asset'
+            path.write_bytes(b'synthetic')
+            failure = None
+            try:
+                client.upload(42, 'lynkco-update.json', path)
+            except module.MirrorError as error:
+                failure = error
+            args = start.call_args.args[0]
+            self.assertNotIn(secret, str(args))
+            self.assertNotIn(secret, output.getvalue() + str(failure))
+            self.assertIn('--connect-timeout', args)
+            self.assertIn('--max-time', args)
+            self.assertEqual(args[1], '--disable')
+            self.assertIn(secret.encode(), process.communicate.call_args_list[0].kwargs['input'])
+            self.assertNotIn('--location', args)
+        return failure, process, output.getvalue()
+
+    def test_curl_codes_and_http_statuses_never_leak_bodies_or_errors(self):
+        for code in (18, 28, 55, 56):
+            failure, _, _ = self.wire([(b'SYNTHETIC-SECRET-NOT-REAL\n000', b'SYNTHETIC-SECRET-NOT-REAL')], code)
+            self.assertIsInstance(failure, module.RetryableUpload)
+        for status in (b'409', b'429', b'503'):
+            failure, _, _ = self.wire([(b'body\n' + status, b'')])
+            self.assertIsInstance(failure, module.RetryableUpload)
+        for status in (b'401', b'403', b'garbage'):
+            failure, _, _ = self.wire([(b'body\n' + status, b'')])
+            self.assertIsInstance(failure, module.MirrorError)
+            self.assertNotIsInstance(failure, module.RetryableUpload)
+        failure, _, _ = self.wire([(b'invalid-json-but-reconcile-required\n201', b'')])
+        self.assertIsNone(failure)
+
+    def test_heartbeat_and_watchdog_kill_process(self):
+        failure, process, output = self.wire([
+            module.subprocess.TimeoutExpired('curl', 15), (b'\n201', b'')],
+            clock=[0, 0, 15, 15, 15])
+        self.assertIsNone(failure)
+        self.assertIn('Upload waiting', output)
+        self.assertIsNone(process.communicate.call_args_list[1].kwargs['input'])
+        process.kill.assert_not_called()
+        failure, process, _ = self.wire([
+            module.subprocess.TimeoutExpired('curl', 15), (b'', b'')],
+            clock=[0, 0, 606, 606], alive=True)
+        self.assertIsInstance(failure, module.RetryableUpload)
+        process.kill.assert_called_once()
+        self.assertEqual(process.communicate.call_count, 2)
+
+    def reconcile_fixture(self, upload):
+        client = FakeClient()
+        client.create_release(client.tag, client.source)
+        name = 'lynkco-update.json'
+        with tempfile.TemporaryDirectory() as directory, patch.object(module.time, 'sleep'):
+            path = Path(directory) / name
+            path.write_bytes(client.bytes[name])
+            digest = module.sha256(path)
+            upload(client, name, path, digest)
+
+    def test_success_without_persistence_exhausts_and_blocks_promotion(self):
+        client = FakeClient()
+        with patch.object(client, 'upload') as upload, patch.object(module.time, 'sleep'):
+            with self.assertRaisesRegex(module.MirrorError, 'remained incomplete'):
+                module.mirror(client, client.tag)
+        self.assertEqual(upload.call_count, module.UPLOAD_ATTEMPTS)
+        self.assertEqual(client.promotions, 0)
+
+    def test_retry_missing_and_lost_response_reconcile_before_resend(self):
+        def check(client, name, path, digest):
+            real_upload = client.upload
+            calls = []
+            def upload(*args):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise module.RetryableUpload('curl exit 28')
+                real_upload(*args)
+                raise module.RetryableUpload('curl exit 18')
+            with patch.object(client, 'upload', side_effect=upload):
+                module.upload_with_retry(client, client.tag, 42, name, path, digest)
+                module.upload_with_retry(client, client.tag, 42, name, path, digest)
+            self.assertEqual(len(calls), 2)
+        self.reconcile_fixture(check)
+
+    def test_matching_skip_conflict_and_unknown_state_fail_closed(self):
+        def check(client, name, path, digest):
+            client.attachments[name] = client.bytes[name]
+            with patch.object(client, 'upload') as upload:
+                module.upload_with_retry(client, client.tag, 42, name, path, digest)
+                client.attachments[name] = b'conflict'
+                with self.assertRaisesRegex(module.MirrorError, 'different bytes'):
+                    module.upload_with_retry(client, client.tag, 42, name, path, digest)
+                with patch.object(client, 'gitee_release', side_effect=module.MirrorError('unknown')):
+                    with self.assertRaisesRegex(module.MirrorError, 'unknown'):
+                        module.upload_with_retry(client, client.tag, 42, name, path, digest)
+                upload.assert_not_called()
+        self.reconcile_fixture(check)
+
+    def test_single_asset_failure_still_checks_other_target_and_blocks_both_feeds(self):
+        clients = [FakeClient(), FakeClient()]
+        for client in clients:
+            client.require_master = lambda: None
+            client.publish_stable_manifest = lambda *a, **kw: self.fail('raw feed advanced')
+        with patch.object(clients[0], 'upload', side_effect=module.MirrorError('one asset rejected')), \
+             patch.object(module, 'Mirror', side_effect=clients):
+            with self.assertRaisesRegex(module.MirrorError, 'one asset rejected'):
+                module.mirror_targets('synthetic', 'synthetic', clients[0].tag, module.DEFAULT_TARGETS)
+        self.assertEqual(clients[0].promotions, 0)
+        self.assertEqual(clients[1].uploads, 9)
+        self.assertEqual(clients[1].promotions, 1)
+
+    def test_partial_run_keeps_completed_assets_and_rerun_only_uploads_missing(self):
+        client = FakeClient()
+        original = client.upload
+        name = sorted(module.EXPECTED)[3]
+        def fail(release_id, filename, path):
+            if filename == name:
+                raise module.MirrorError('synthetic one-asset failure')
+            original(release_id, filename, path)
+        with patch.object(client, 'upload', side_effect=fail):
+            with self.assertRaisesRegex(module.MirrorError, 'one-asset failure'):
+                module.mirror(client, client.tag)
+        completed = len(client.attachments)
+        self.assertGreater(completed, 0)
+        self.assertEqual(client.promotions, 0)
+        module.mirror(client, client.tag)
+        self.assertEqual(client.uploads, len(module.EXPECTED))
+        self.assertEqual(client.attachments, client.bytes)
 
 
 class ApiTests(unittest.TestCase):

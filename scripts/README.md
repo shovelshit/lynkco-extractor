@@ -64,8 +64,21 @@ GitHub assets. Do not manually delete a whole release to recover. Temporary copi
 exist only on the runner for this run, and are not exported as artifacts.
 
 Response-read interruptions (including `http.client.IncompleteRead`, other HTTP
-protocol failures and I/O errors) enter the same safe reconciliation path. Only
-the exception type is reported, never partial response bytes or exception details.
+protocol failures and I/O errors) fail closed for API/download operations.
+Uploads use streaming curl multipart instead of building the complete payload in
+memory. Every transfer has a 30-second connection limit, a 600-second overall
+limit, and a process watchdog with five seconds of cleanup allowance. A heartbeat
+prints the target, filename and elapsed seconds every 15 seconds; response logs
+include HTTP status and elapsed time. Credentials pass through stdin only, never
+argv, temporary files, response bodies or diagnostics. curl user config is disabled.
+Transient transport/HTTP failures (including 409) are reconciled before any resend;
+up to five attempts are allowed with bounded backoff. A successful HTTP response
+also requires immediate remote enumeration and downloaded SHA256 verification.
+Matching files skip upload, conflicting or unknown remote bytes fail closed, and
+an absent file after all attempts fails the run. API and download socket limits
+remain 90 and 180 seconds respectively; the workflow retains its 90-minute job
+deadline. Repeated slow transfers can exhaust that job budget; use a new dispatch
+after it finishes to resume by remote hash, without uploading completed assets.
 After a replacement upload is interrupted, a fresh remote list and downloaded
 hash decide the outcome: matching new bytes are accepted without reupload or
 rollback; confirmed missing bytes trigger restoration of the old attachment rather
@@ -127,10 +140,12 @@ Tests cover conflict opt-in, hash skip, published missing-file repair, per-file
 replacement, unrelated-asset retention, upload/delete lost responses, restoration,
 failed restoration then rerun, incomplete/changed source blocking, pagination,
 204 handling, zero-write preflight, latest race and raw no-op hash verification.
-Response interruption regressions use the real HTTP upload/read boundary with
-synthetic responses and forbidden network: accepted upload, missing upload with
+Response interruption regressions mock the curl process boundary and use real
+urllib response parsing for API reads with synthetic responses: accepted upload, missing upload with
 verified restoration, unknown state with no further writes, no credential details
 in diagnostics, no raw advance on failure, and safe reruns.
+Additional cases cover process heartbeat/deadline cleanup, curl/HTTP error codes,
+HTTP success without persistence, retry and resume after partial completion.
 
 After independent testing, acceptance and an authorized workflow publication,
 first dispatch with `dry_run=true` against an existing complete stable tag; inspect
