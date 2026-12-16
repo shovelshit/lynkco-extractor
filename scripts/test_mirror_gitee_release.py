@@ -73,8 +73,8 @@ class FakeClient:
 class ParallelUploadTests(unittest.TestCase):
     def test_worker_bounds(self):
         with patch.dict(module.os.environ, {}, clear=True):
-            self.assertEqual(module.upload_worker_count(), 4)
-        for value, expected in (("0", 1), ("-9", 1), ("1", 1), ("4", 4), ("6", 6), ("99", 6)):
+            self.assertEqual(module.upload_worker_count(), 9)
+        for value, expected in (("0", 1), ("-9", 1), ("1", 1), ("4", 4), ("6", 6), ("8", 8), ("9", 9), ("10", 9), ("99", 9)):
             with patch.dict(module.os.environ, {"UPLOAD_WORKERS": value}):
                 self.assertEqual(module.upload_worker_count(), expected)
         with self.assertRaises(module.MirrorError):
@@ -82,14 +82,14 @@ class ParallelUploadTests(unittest.TestCase):
 
     def test_workers_have_independent_openers(self):
         client = module.Mirror("fixture-gh", "fixture-gitee")
-        workers = [client.upload_client() for _ in range(4)]
-        self.assertEqual(len({id(worker.opener) for worker in [client] + workers}), 5)
+        workers = [client.upload_client() for _ in range(9)]
+        self.assertEqual(len({id(worker.opener) for worker in [client] + workers}), 10)
 
     def test_parallel_and_failure_waits_without_promotion_or_raw(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
                 client = FakeClient()
-                barrier = threading.Barrier(4, timeout=5)
+                barrier = threading.Barrier(9, timeout=5)
                 lock = threading.Lock()
                 started, finished, clients, check_dirs = [], [], [], []
                 failed_name = sorted(module.EXPECTED)[0]
@@ -97,11 +97,9 @@ class ParallelUploadTests(unittest.TestCase):
 
                 def transfer(release_id, name, path):
                     with lock:
-                        index = len(started)
                         started.append(name)
                         check_dirs.append(path.parent)
-                    if index < 4:
-                        barrier.wait()
+                    barrier.wait()
                     try:
                         if fail and name == failed_name:
                             raise module.MirrorError("synthetic upload failure")
@@ -123,7 +121,7 @@ class ParallelUploadTests(unittest.TestCase):
                 client.publish_stable_manifest = Mock()
                 with patch.object(client, "upload_client", side_effect=new_client), \
                      patch.object(module, "Mirror", return_value=client), \
-                     patch.dict(module.os.environ, {"UPLOAD_WORKERS": "4"}):
+                     patch.dict(module.os.environ, {}, clear=True):
                     if fail:
                         with self.assertRaisesRegex(module.MirrorError, "Parallel asset uploads failed"):
                             module.mirror_targets("fixture", "fixture", client.tag, TEST_TARGETS[:1])
@@ -459,13 +457,39 @@ class TransportInterruptionTests(unittest.TestCase):
 
 
 class BoundedUploadTests(unittest.TestCase):
+    def test_curl_stream_progress_is_collected_without_per_update_logs(self):
+        import contextlib
+        import io
+        real_popen = module.subprocess.Popen
+
+        def synthetic_transfer(command, **kwargs):
+            # Exercise real buffered pipes without curl or any network access.
+            return real_popen([sys.executable, '-c',
+                "import sys; sys.stdin.buffer.read(); "
+                "sys.stderr.write(''.join(f'{n}%\\r' for n in range(101))); "
+                "sys.stderr.flush(); sys.stdout.write('\\n201')"], **kwargs)
+
+        output = io.StringIO()
+        client = module.Mirror('fixture-gh', 'fixture-gitee')
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(module.subprocess, 'Popen', side_effect=synthetic_transfer), \
+             contextlib.redirect_stdout(output):
+            path = Path(directory) / 'asset'
+            path.write_bytes(b'synthetic')
+            client.upload(42, 'lynkco-update.json', path)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn('lynkco-update.json: bytes=9', lines[0])
+        self.assertIn('HTTP 201', lines[1])
+        self.assertNotIn('Upload progress', output.getvalue())
+
     def test_progress_format_uses_measured_bytes_and_unknown_total(self):
         line = module.format_upload_progress("owner/repo asset.bin", 512, 1024, 2, 0.0, 2.0)
-        self.assertIn("512 B/1024 B", line)
         self.assertIn("50.0%", line)
         self.assertIn("rate=256.0 B/s", line)
+        self.assertNotIn("elapsed=", line)
+        self.assertNotIn("attempt=", line)
         unknown = module.format_upload_progress("owner/repo asset.bin", 512, None, 1, 0.0, 2.0)
-        self.assertIn("512 B/?", unknown)
         self.assertIn("unknown", unknown)
         self.assertNotIn("%", unknown.split("unknown", 1)[1].split("rate", 1)[0])
 
@@ -538,15 +562,17 @@ class BoundedUploadTests(unittest.TestCase):
         self.assertIsNone(failure)
 
     def test_heartbeat_and_watchdog_kill_process(self):
+        self.assertEqual(module.UPLOAD_HEARTBEAT_SECONDS, 60)
         failure, process, output = self.wire([
-            module.subprocess.TimeoutExpired('curl', 15), (b'\n201', b'')],
-            clock=[0, 0, 15, 15, 15])
+            module.subprocess.TimeoutExpired('curl', 60), (b'\n201', b'')],
+            clock=[0, 0, 60, 60, 60])
         self.assertIsNone(failure)
-        self.assertIn('Upload waiting', output)
+        self.assertEqual(output.count('Upload progress'), 1)
+        self.assertEqual(process.communicate.call_args_list[0].kwargs['timeout'], 60)
         self.assertIsNone(process.communicate.call_args_list[1].kwargs['input'])
         process.kill.assert_not_called()
         failure, process, _ = self.wire([
-            module.subprocess.TimeoutExpired('curl', 15), (b'', b'')],
+            module.subprocess.TimeoutExpired('curl', 60), (b'', b'')],
             clock=[0, 0, 2406, 2406], alive=True)
         self.assertIsInstance(failure, module.RetryableUpload)
         process.kill.assert_called_once()

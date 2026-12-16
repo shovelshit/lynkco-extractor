@@ -43,9 +43,9 @@ MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
 UPLOAD_TOTAL_SECONDS = 2400
 UPLOAD_WATCHDOG_SECONDS = UPLOAD_TOTAL_SECONDS + 5
-UPLOAD_WORKERS = 4
+UPLOAD_WORKERS = 9
 LOG_LOCK = threading.Lock()
-UPLOAD_HEARTBEAT_SECONDS = 15
+UPLOAD_HEARTBEAT_SECONDS = 60
 UPLOAD_ATTEMPTS = 5
 # Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
 # errors. Only exception types, never their potentially sensitive text, are logged.
@@ -61,7 +61,7 @@ def log(*args, **kwargs):
 def upload_worker_count(value=None):
     value = os.environ.get("UPLOAD_WORKERS", str(UPLOAD_WORKERS)) if value is None else value
     try:
-        return max(1, min(6, int(value)))
+        return max(1, min(9, int(value)))
     except (TypeError, ValueError):
         raise MirrorError("UPLOAD_WORKERS must be an integer") from None
 
@@ -72,15 +72,12 @@ def format_upload_progress(label, uploaded, total, attempt, started, now=None):
     elapsed = max(0.0, now - started)
     uploaded = max(0, int(uploaded))
     if total is None or total <= 0:
-        size = f"{uploaded} B/?"
         percent = "unknown"
     else:
         uploaded = min(uploaded, int(total))
-        size = f"{uploaded} B/{int(total)} B"
         percent = f"{uploaded / total * 100:.1f}%"
     rate = uploaded / elapsed if elapsed > 0 else 0.0
-    return (f"Upload progress {label}: {size} ({percent}) "
-            f"rate={rate:.1f} B/s attempt={attempt} elapsed={elapsed:.1f}s")
+    return f"Upload progress {label}: {percent} rate={rate:.1f} B/s"
 
 
 def parse_curl_progress(line, total):
@@ -324,9 +321,7 @@ class Mirror:
         attempt = getattr(self, "current_upload_attempt", 1)
         total = Path(path).stat().st_size
         uploaded = 0
-        log(f'Upload transfer {label}: bytes={Path(path).stat().st_size} '
-              f'connect_timeout={UPLOAD_CONNECT_SECONDS}s total_timeout={UPLOAD_TOTAL_SECONDS}s '
-              f'attempt={attempt}', flush=True)
+        log(f'Upload transfer {label}: bytes={total} attempt={attempt}', flush=True)
         try:
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
@@ -347,8 +342,6 @@ class Mirror:
                             measured = parse_curl_progress(line.decode("ascii", errors="ignore"), total)
                             if measured is not None and measured >= uploaded:
                                 uploaded = measured
-                                log(format_upload_progress(label, uploaded, total,
-                                                              attempt, started), flush=True)
                 progress_thread = threading.Thread(target=read_progress, daemon=True)
                 progress_thread.start()
                 pending = config.encode('utf-8')
@@ -362,11 +355,11 @@ class Mirror:
                             remaining = UPLOAD_WATCHDOG_SECONDS - (time.monotonic() - started)
                             if remaining <= 0:
                                 raise RetryableUpload('upload watchdog deadline exceeded')
-                            time.sleep(min(UPLOAD_HEARTBEAT_SECONDS, remaining))
-                            if process.poll() is None:
-                                log('Upload waiting ' + label + ': ' +
-                                      format_upload_progress(label, uploaded, total, attempt,
-                                                             started) + ' heartbeat', flush=True)
+                            try:
+                                process.wait(timeout=min(UPLOAD_HEARTBEAT_SECONDS, remaining))
+                            except subprocess.TimeoutExpired:
+                                log(format_upload_progress(label, uploaded, total, attempt,
+                                                           started), flush=True)
                         output = process.stdout.read()
                     else:
                         # Lightweight test doubles and compatibility shims may
@@ -381,9 +374,8 @@ class Mirror:
                                 break
                             except subprocess.TimeoutExpired:
                                 pending = None
-                                log('Upload waiting ' + label + ': ' +
-                                      format_upload_progress(label, uploaded, total, attempt,
-                                                             started) + ' heartbeat', flush=True)
+                                log(format_upload_progress(label, uploaded, total, attempt,
+                                                           started), flush=True)
                 finally:
                     progress_stop.set()
                     if process.poll() is None:
@@ -469,7 +461,6 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
         if reconcile():
             log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
             return
-        log(f"Asset {name}: upload attempt {attempt + 1}/{UPLOAD_ATTEMPTS}", flush=True)
         interrupted = None
         try:
             client.current_upload_attempt = attempt + 1
@@ -483,7 +474,9 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
             return
         if not retry_missing or attempt == UPLOAD_ATTEMPTS - 1:
             raise MirrorError(f"Gitee upload remained incomplete: {name} ({interrupted or 'not visible after response'})")
-        time.sleep(3 * (attempt + 1))
+        delay = 3 * (attempt + 1)
+        log(f"Asset {name}: retry in {delay}s ({interrupted or 'not visible after response'})", flush=True)
+        time.sleep(delay)
 
 
 def ensure_source_unchanged(client, tag, source):
@@ -623,7 +616,6 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
                     replace_attachment(worker, tag, release_id, name, path, assets[name][1],
                                        Path(asset_directory) / (name + ".backup"))
                 else:
-                    log(f"Uploading {name}")
                     upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
 
         log(f"Parallel uploads: {len(pending)} assets, workers={upload_workers}")

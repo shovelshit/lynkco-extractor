@@ -44,6 +44,7 @@ jobs:
       - name: Verify and mirror release assets
         env:
           PYTHONUNBUFFERED: '1'
+          # Script defaults: 9 upload workers (all assets), 60-second progress logs.
           GITEE_MIRROR_TARGETS: shovelshit/lynkco-extractor
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           REPLACE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_existing || false }}
