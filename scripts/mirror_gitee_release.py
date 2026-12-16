@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mirror one verified, stable GitHub release to each configured Gitee repository.
+"""Mirror one verified, stable GitHub release to the configured Gitee repository.
 
 Only a complete, download-verified Gitee release is promoted from prerelease.
 Credentials are read from the environment and never included in diagnostics.
@@ -8,12 +8,14 @@ Credentials are read from the environment and never included in diagnostics.
 import base64
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
 import sys
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 SOURCE = "shovelshit/lynkco-extractor"
-DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"), ("aka-ljf", "lynkco-extractor-releases"))
+DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"),)
 EXPECTED = frozenset({
     "lynkco-gui-windows-amd64.exe",
     "lynkco-gui-windows-amd64.zip",
@@ -37,11 +39,40 @@ TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
 UPLOAD_TOTAL_SECONDS = 600
+UPLOAD_WATCHDOG_SECONDS = 605
 UPLOAD_HEARTBEAT_SECONDS = 15
 UPLOAD_ATTEMPTS = 5
 # Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
 # errors. Only exception types, never their potentially sensitive text, are logged.
 TRANSPORT_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
+
+
+def format_upload_progress(label, uploaded, total, attempt, started, now=None):
+    """Render one safe upload progress line from measured stream progress."""
+    now = time.monotonic() if now is None else now
+    elapsed = max(0.0, now - started)
+    uploaded = max(0, int(uploaded))
+    if total is None or total <= 0:
+        size = f"{uploaded} B/?"
+        percent = "unknown"
+    else:
+        uploaded = min(uploaded, int(total))
+        size = f"{uploaded} B/{int(total)} B"
+        percent = f"{uploaded / total * 100:.1f}%"
+    rate = uploaded / elapsed if elapsed > 0 else 0.0
+    return (f"Upload progress {label}: {size} ({percent}) "
+            f"rate={rate:.1f} B/s attempt={attempt} elapsed={elapsed:.1f}s")
+
+
+def parse_curl_progress(line, total):
+    """Convert curl's real progress-meter percentage into transferred bytes."""
+    match = re.search(r"(\d+(?:\.\d+)?)%", line)
+    if not match:
+        return None
+    percent = min(100.0, max(0.0, float(match.group(1))))
+    if total is None or total <= 0:
+        return None
+    return min(int(total), int(round(total * percent / 100.0)))
 
 
 class MirrorError(Exception):
@@ -256,7 +287,8 @@ class Mirror:
             return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace(
                 '\r', '\\r').replace('\n', '\\n') + '"'
         config = 'form-string = ' + quote_config('access_token=' + self.gitee_token) + '\n'
-        command = ['curl', '--disable', '--silent', '--proto', '=https',
+        command = ['curl', '--disable', '--proto', '=https',
+                   '--http1.1', '--header', 'Expect:', '--progress-bar',
                    '--connect-timeout', str(UPLOAD_CONNECT_SECONDS),
                    '--max-time', str(UPLOAD_TOTAL_SECONDS), '--config', '-',
                    '--form', f'file=@"{Path(path).resolve()}";filename="{name}"',
@@ -265,28 +297,75 @@ class Mirror:
                    '--write-out', '\n%{http_code}', self.gitee_url(f'/{release_id}/attach_files')]
         started = time.monotonic()
         label = f'{self.owner}/{self.repo} {name}'
+        attempt = getattr(self, "current_upload_attempt", 1)
+        total = Path(path).stat().st_size
+        uploaded = 0
         print(f'Upload transfer {label}: bytes={Path(path).stat().st_size} '
-              f'connect_timeout={UPLOAD_CONNECT_SECONDS}s total_timeout={UPLOAD_TOTAL_SECONDS}s', flush=True)
+              f'connect_timeout={UPLOAD_CONNECT_SECONDS}s total_timeout={UPLOAD_TOTAL_SECONDS}s '
+              f'attempt={attempt}', flush=True)
         try:
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE) as process:
+                # curl's progress meter is emitted by the real transfer stream
+                # on stderr. Consume it concurrently so it cannot block curl;
+                # never print the response body or stderr itself.
+                progress_stop = threading.Event()
+                def read_progress():
+                    nonlocal uploaded
+                    stream = getattr(process, "stderr", None)
+                    if not isinstance(stream, io.BufferedIOBase):
+                        return
+                    while not progress_stop.is_set():
+                        chunk = stream.read(256)
+                        if not chunk:
+                            return
+                        for line in re.split(br"[\r\n]+", chunk):
+                            measured = parse_curl_progress(line.decode("ascii", errors="ignore"), total)
+                            if measured is not None and measured >= uploaded:
+                                uploaded = measured
+                                print(format_upload_progress(label, uploaded, total,
+                                                              attempt, started), flush=True)
+                progress_thread = threading.Thread(target=read_progress, daemon=True)
+                progress_thread.start()
                 pending = config.encode('utf-8')
                 try:
-                    while True:
-                        remaining = UPLOAD_TOTAL_SECONDS + 5 - (time.monotonic() - started)
-                        if remaining <= 0:
-                            raise RetryableUpload('upload process deadline exceeded')
-                        try:
-                            output, _ = process.communicate(input=pending,
-                                timeout=min(UPLOAD_HEARTBEAT_SECONDS, remaining))
-                            break
-                        except subprocess.TimeoutExpired:
-                            pending = None
-                            print(f'Upload waiting {label}: elapsed={time.monotonic() - started:.0f}s', flush=True)
+                    # Real Popen streams are drained manually so the progress
+                    # reader and the response reader never race in communicate().
+                    if isinstance(process.stdin, io.BufferedIOBase):
+                        process.stdin.write(pending)
+                        process.stdin.close()
+                        while process.poll() is None:
+                            remaining = UPLOAD_WATCHDOG_SECONDS - (time.monotonic() - started)
+                            if remaining <= 0:
+                                raise RetryableUpload('upload watchdog deadline exceeded')
+                            time.sleep(min(UPLOAD_HEARTBEAT_SECONDS, remaining))
+                            if process.poll() is None:
+                                print('Upload waiting ' + label + ': ' +
+                                      format_upload_progress(label, uploaded, total, attempt,
+                                                             started) + ' heartbeat', flush=True)
+                        output = process.stdout.read()
+                    else:
+                        # Lightweight test doubles and compatibility shims may
+                        # expose only communicate(); retain their bounded path.
+                        while True:
+                            remaining = UPLOAD_WATCHDOG_SECONDS - (time.monotonic() - started)
+                            if remaining <= 0:
+                                raise RetryableUpload('upload watchdog deadline exceeded')
+                            try:
+                                output, _ = process.communicate(input=pending,
+                                    timeout=min(UPLOAD_HEARTBEAT_SECONDS, remaining))
+                                break
+                            except subprocess.TimeoutExpired:
+                                pending = None
+                                print('Upload waiting ' + label + ': ' +
+                                      format_upload_progress(label, uploaded, total, attempt,
+                                                             started) + ' heartbeat', flush=True)
                 finally:
+                    progress_stop.set()
                     if process.poll() is None:
                         process.kill()
                         process.communicate()
+                    progress_thread.join(timeout=1)
                 # Never echo response bodies, stderr, config or command objects.
                 if process.returncode:
                     raise RetryableUpload(f'curl exit {process.returncode}')
@@ -369,6 +448,7 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
         print(f"Asset {name}: upload attempt {attempt + 1}/{UPLOAD_ATTEMPTS}", flush=True)
         interrupted = None
         try:
+            client.current_upload_attempt = attempt + 1
             client.upload(release_id, name, path)
         except RetryableUpload as err:
             interrupted = err
@@ -554,7 +634,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
     failures = []
     results = []
     with tempfile.TemporaryDirectory(prefix="lynkco-source-") as directory:
-        # Both targets must use one verified GitHub snapshot, even on partial failure.
+        # Configured targets share one verified GitHub snapshot, even on partial failure.
         first = Mirror(github_token, gitee_token, targets[0])
         prepared = prepare_source(first, tag, directory)
         verified_clients = []
@@ -572,7 +652,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
             results.append((target, release_id))
             verified_clients.append((label, client))
             print(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
-        # Do not advance either raw feed if any release failed verification.
+        # Do not advance a raw feed if any release failed verification.
         if not failures or dry_run:
             for label, client in verified_clients:
                 try:
