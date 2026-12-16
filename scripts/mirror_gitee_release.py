@@ -6,12 +6,15 @@ Credentials are read from the environment and never included in diagnostics.
 """
 
 import base64
+import builtins
+import concurrent.futures
 import hashlib
 import http.client
 import io
 import json
 import os
 import re
+import shutil
 import sys
 import subprocess
 import tempfile
@@ -38,13 +41,29 @@ EXPECTED = frozenset({
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
-UPLOAD_TOTAL_SECONDS = 600
-UPLOAD_WATCHDOG_SECONDS = 605
+UPLOAD_TOTAL_SECONDS = 2400
+UPLOAD_WATCHDOG_SECONDS = UPLOAD_TOTAL_SECONDS + 5
+UPLOAD_WORKERS = 4
+LOG_LOCK = threading.Lock()
 UPLOAD_HEARTBEAT_SECONDS = 15
 UPLOAD_ATTEMPTS = 5
 # Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
 # errors. Only exception types, never their potentially sensitive text, are logged.
 TRANSPORT_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
+
+
+def log(*args, **kwargs):
+    with LOG_LOCK:
+        kwargs.setdefault("flush", True)
+        builtins.print(*args, **kwargs)
+
+
+def upload_worker_count(value=None):
+    value = os.environ.get("UPLOAD_WORKERS", str(UPLOAD_WORKERS)) if value is None else value
+    try:
+        return max(1, min(6, int(value)))
+    except (TypeError, ValueError):
+        raise MirrorError("UPLOAD_WORKERS must be an integer") from None
 
 
 def format_upload_progress(label, uploaded, total, attempt, started, now=None):
@@ -127,6 +146,10 @@ class Mirror:
         self.gitee_token = gitee_token
         self.opener = urllib.request.build_opener(SafeRedirect())
 
+    def upload_client(self):
+        # An opener and retry state belong to exactly one asset worker.
+        return Mirror(self.github_token, self.gitee_token, (self.owner, self.repo))
+
     def request(self, url, *, method="GET", fields=None, token=None, accept=None, not_found_ok=True):
         headers = {"User-Agent": "lynkco-release-mirror/1", "Accept": accept or "application/json"}
         if token:
@@ -157,7 +180,7 @@ class Mirror:
         latest = self.request(f"https://api.github.com/repos/{SOURCE}/releases/latest",
                               token=self.github_token, accept="application/vnd.github+json")
         if not latest or latest.get("tag_name") != tag:
-            print(f"Skip stable manifest: {tag} is not GitHub latest", flush=True)
+            log(f"Skip stable manifest: {tag} is not GitHub latest", flush=True)
             return
         if github_assets(latest) != assets:
             raise MirrorError("GitHub latest changed; retry with a complete source release")
@@ -168,14 +191,14 @@ class Mirror:
         existing = self.request(f"{path}?{query}")
         needs_write = not existing or "".join(existing.get("content", "").split()) != encoded
         if dry_run:
-            print(f"Stable manifest {tag}: {'would update' if needs_write else 'contents match'}", flush=True)
+            log(f"Stable manifest {tag}: {'would update' if needs_write else 'contents match'}", flush=True)
             raw = f"https://gitee.com/{self.owner}/{self.repo}/raw/master/lynkco-update.json"
             checked = paths["lynkco-update.json"].with_suffix(".raw-check")
             try:
                 download_gitee(self, raw, checked, "lynkco-update.json (preflight)")
-                print(f"Stable raw {tag}: {'matches' if sha256(checked) == digest else 'differs'}", flush=True)
+                log(f"Stable raw {tag}: {'matches' if sha256(checked) == digest else 'differs'}", flush=True)
             except MirrorError:
-                print(f"Stable raw {tag}: unavailable", flush=True)
+                log(f"Stable raw {tag}: unavailable", flush=True)
             return
         if needs_write:
             # Recheck immediately before writing; Actions serializes all mirror tags.
@@ -194,7 +217,7 @@ class Mirror:
         for attempt in range(6):
             download_gitee(self, raw, checked, "lynkco-update.json (stable)")
             if sha256(checked) == digest:
-                print(f"Verified Gitee stable manifest for {tag}", flush=True)
+                log(f"Verified Gitee stable manifest for {tag}", flush=True)
                 return
             if attempt < 5:
                 time.sleep(5)
@@ -290,7 +313,8 @@ class Mirror:
         command = ['curl', '--disable', '--proto', '=https',
                    '--http1.1', '--header', 'Expect:', '--progress-bar',
                    '--connect-timeout', str(UPLOAD_CONNECT_SECONDS),
-                   '--max-time', str(UPLOAD_TOTAL_SECONDS), '--config', '-',
+                   '--max-time', str(UPLOAD_TOTAL_SECONDS),
+                   '--speed-limit', '1024', '--speed-time', '90', '--config', '-',
                    '--form', f'file=@"{Path(path).resolve()}";filename="{name}"',
                    '--header', 'Accept: application/json',
                    '--user-agent', 'lynkco-release-mirror/2',
@@ -300,7 +324,7 @@ class Mirror:
         attempt = getattr(self, "current_upload_attempt", 1)
         total = Path(path).stat().st_size
         uploaded = 0
-        print(f'Upload transfer {label}: bytes={Path(path).stat().st_size} '
+        log(f'Upload transfer {label}: bytes={Path(path).stat().st_size} '
               f'connect_timeout={UPLOAD_CONNECT_SECONDS}s total_timeout={UPLOAD_TOTAL_SECONDS}s '
               f'attempt={attempt}', flush=True)
         try:
@@ -323,7 +347,7 @@ class Mirror:
                             measured = parse_curl_progress(line.decode("ascii", errors="ignore"), total)
                             if measured is not None and measured >= uploaded:
                                 uploaded = measured
-                                print(format_upload_progress(label, uploaded, total,
+                                log(format_upload_progress(label, uploaded, total,
                                                               attempt, started), flush=True)
                 progress_thread = threading.Thread(target=read_progress, daemon=True)
                 progress_thread.start()
@@ -340,7 +364,7 @@ class Mirror:
                                 raise RetryableUpload('upload watchdog deadline exceeded')
                             time.sleep(min(UPLOAD_HEARTBEAT_SECONDS, remaining))
                             if process.poll() is None:
-                                print('Upload waiting ' + label + ': ' +
+                                log('Upload waiting ' + label + ': ' +
                                       format_upload_progress(label, uploaded, total, attempt,
                                                              started) + ' heartbeat', flush=True)
                         output = process.stdout.read()
@@ -357,7 +381,7 @@ class Mirror:
                                 break
                             except subprocess.TimeoutExpired:
                                 pending = None
-                                print('Upload waiting ' + label + ': ' +
+                                log('Upload waiting ' + label + ': ' +
                                       format_upload_progress(label, uploaded, total, attempt,
                                                              started) + ' heartbeat', flush=True)
                 finally:
@@ -375,7 +399,7 @@ class Mirror:
                 if not re.fullmatch(r'2[0-9]{2}', status):
                     raise MirrorError('Asset upload failed with HTTP ' +
                                       (status if re.fullmatch(r'[0-9]{3}', status) else 'unknown'))
-                print(f'Upload response {label}: HTTP {status} elapsed={time.monotonic() - started:.1f}s; verifying', flush=True)
+                log(f'Upload response {label}: HTTP {status} elapsed={time.monotonic() - started:.1f}s; verifying', flush=True)
         except OSError as exc:
             raise MirrorError(f'Upload process unavailable: {type(exc).__name__}') from None
 
@@ -422,7 +446,7 @@ def download_gitee(client, url, path, name):
         except (MirrorError, TimeoutError, ConnectionError) as exc:
             if attempt == 3:
                 raise MirrorError(f"Gitee download failed for {name}: {exc}") from None
-            print(f"Waiting for Gitee attachment {name}: {exc}", flush=True)
+            log(f"Waiting for Gitee attachment {name}: {exc}", flush=True)
             time.sleep(5 * (attempt + 1))
 
 
@@ -443,19 +467,19 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
     for attempt in range(UPLOAD_ATTEMPTS):
         # A restart or a lost response may already have committed these bytes.
         if reconcile():
-            print(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
+            log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
             return
-        print(f"Asset {name}: upload attempt {attempt + 1}/{UPLOAD_ATTEMPTS}", flush=True)
+        log(f"Asset {name}: upload attempt {attempt + 1}/{UPLOAD_ATTEMPTS}", flush=True)
         interrupted = None
         try:
             client.current_upload_attempt = attempt + 1
             client.upload(release_id, name, path)
         except RetryableUpload as err:
             interrupted = err
-            print(f"Asset {name}: interrupted ({err}); checking Gitee", flush=True)
+            log(f"Asset {name}: interrupted ({err}); checking Gitee", flush=True)
         # Even HTTP 2xx does not establish persistence or correct bytes.
         if reconcile():
-            print(f"Asset {name}: verified SHA256={digest}", flush=True)
+            log(f"Asset {name}: verified SHA256={digest}", flush=True)
             return
         if not retry_missing or attempt == UPLOAD_ATTEMPTS - 1:
             raise MirrorError(f"Gitee upload remained incomplete: {name} ({interrupted or 'not visible after response'})")
@@ -485,11 +509,11 @@ def prepare_source(client, tag, directory):
     assets = github_assets(source)
     paths = {name: Path(directory) / name for name in EXPECTED}
     for name, (url, digest) in assets.items():
-        print(f"Source asset {name}: downloading", flush=True)
+        log(f"Source asset {name}: downloading", flush=True)
         client.download(url, paths[name])
         if sha256(paths[name]) != digest:
             raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
-        print(f"Source asset {name}: verified SHA256={digest}", flush=True)
+        log(f"Source asset {name}: verified SHA256={digest}", flush=True)
     sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
     for name, digest in sums.items():
         if sha256(paths[name]) != digest:
@@ -548,7 +572,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup):
                 download_gitee(client, url, checked, name)
                 if sha256(checked) != old_digest:
                     raise MirrorError("Restored attachment checksum mismatch")
-            print(f"Previous attachment retained/restored: {name}; rerun to finish", flush=True)
+            log(f"Previous attachment retained/restored: {name}; rerun to finish", flush=True)
         except MirrorError as recovery:
             raise MirrorError(f"Replacement failed for {name}; recovery failed ({recovery}); "
                               "rerun the Action to repair from GitHub") from None
@@ -556,6 +580,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup):
 
 
 def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
+    upload_workers = upload_worker_count()
     with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
         source, paths, assets = prepared or prepare_source(client, tag, directory)
         destination = client.gitee_release(tag)
@@ -563,14 +588,14 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         attachments = release_attachments(destination or {})
         conflicts = []
         for name, url in attachments.items():
-            print(f"Asset {name}: checking existing SHA256", flush=True)
+            log(f"Asset {name}: checking existing SHA256", flush=True)
             checked = Path(directory) / (name + ".gitee")
             download_gitee(client, url, checked, name)
             if sha256(checked) != assets[name][1]:
                 conflicts.append(name)
             else:
-                print(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
-        print(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
+                log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
+        log(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
               f"add {len(EXPECTED - attachments.keys())}, replace {len(conflicts)}", flush=True)
         if conflicts and not replace_existing:
             raise MirrorError("Existing Gitee attachment has different bytes: " + ", ".join(conflicts) +
@@ -583,16 +608,39 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         if not destination or destination.get("tag_name") != tag or not destination.get("id"):
             raise MirrorError("Gitee release creation or lookup returned an invalid release")
         release_id = destination["id"]
-        # Update archives before the release manifest/checksum list; raw is last.
-        for name in sorted(EXPECTED, key=lambda name: (name in {"lynkco-update.json", "SHA256SUMS.txt"}, name)):
-            if name in conflicts:
-                print(f"Asset {name}: replacing conflicting attachment", flush=True)
-                ensure_source_unchanged(client, tag, source)
-                replace_attachment(client, tag, release_id, name, paths[name], assets[name][1],
-                                   Path(directory) / (name + ".backup"))
-            elif name not in attachments:
-                print(f"Uploading {name}", flush=True)
-                upload_with_retry(client, tag, release_id, name, paths[name], assets[name][1])
+        pending = sorted(set(conflicts) | (EXPECTED - attachments.keys()))
+        failures = []
+
+        def upload_asset(name):
+            worker = client.upload_client()
+            # Keep all retry/recovery/check files private to this worker, too.
+            with tempfile.TemporaryDirectory(prefix="asset-", dir=directory) as asset_directory:
+                path = Path(asset_directory) / name
+                shutil.copyfile(paths[name], path)
+                if name in conflicts:
+                    log(f"Asset {name}: replacing conflicting attachment")
+                    ensure_source_unchanged(worker, tag, source)
+                    replace_attachment(worker, tag, release_id, name, path, assets[name][1],
+                                       Path(asset_directory) / (name + ".backup"))
+                else:
+                    log(f"Uploading {name}")
+                    upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
+
+        log(f"Parallel uploads: {len(pending)} assets, workers={upload_workers}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=upload_workers) as executor:
+            futures = {executor.submit(upload_asset, name): name for name in pending}
+            for future in concurrent.futures.as_completed(futures):
+                name = futures[future]
+                try:
+                    future.result()
+                except Exception as error:
+                    # Unknown exceptions may carry request/credential details.
+                    detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
+                    failures.append(f"{name}: {detail}")
+                    log(f"Asset {name}: FAILED ({detail})")
+        # Executor has joined every worker before promotion or raw publication.
+        if failures:
+            raise MirrorError("Parallel asset uploads failed: " + "; ".join(sorted(failures)))
         destination = client.gitee_release(tag)
         if not destination or destination.get("id") != release_id:
             raise MirrorError("Gitee release disappeared after upload")
@@ -601,7 +649,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
             raise MirrorError("Gitee release attachment list is incomplete")
         for name, url in attachments.items():
             checked = Path(directory) / (name + ".verified")
-            print(f"Asset {name}: final SHA256 verification", flush=True)
+            log(f"Asset {name}: final SHA256 verification", flush=True)
             download_gitee(client, url, checked, name)
             if sha256(checked) != assets[name][1]:
                 raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
@@ -640,18 +688,18 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
         verified_clients = []
         for index, target in enumerate(targets):
             label = "/".join(target)
-            print(f"Target {label}: starting {tag}", flush=True)
+            log(f"Target {label}: starting {tag}", flush=True)
             client = first if index == 0 else Mirror(github_token, gitee_token, target)
             try:
                 client.require_master()
                 release_id = mirror(client, tag, replace_existing, dry_run, prepared)
             except MirrorError as error:
-                print(f"Target {label}: FAILED ({error})", flush=True)
+                log(f"Target {label}: FAILED ({error})", flush=True)
                 failures.append(f"{label}: {error}")
                 continue
             results.append((target, release_id))
             verified_clients.append((label, client))
-            print(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
+            log(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
         # Do not advance a raw feed if any release failed verification.
         if not failures or dry_run:
             for label, client in verified_clients:
@@ -686,5 +734,5 @@ if __name__ == "__main__":
     try:
         main()
     except MirrorError as error:
-        print(f"Release mirror failed: {error}", file=sys.stderr)
+        log(f"Release mirror failed: {error}", file=sys.stderr)
         sys.exit(1)

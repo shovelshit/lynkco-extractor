@@ -1,4 +1,5 @@
 import hashlib
+import threading
 import sys
 import tempfile
 import unittest
@@ -30,6 +31,9 @@ class FakeClient:
         self.uploads = 0
         self.promotions = 0
         self.deletions = []
+
+    def upload_client(self):
+        return self
 
     def github_url(self, name):
         return f"https://github.com/{module.SOURCE}/releases/download/{self.tag}/{name}"
@@ -64,6 +68,76 @@ class FakeClient:
     def download(self, url, path):
         name = url.rsplit("/", 1)[-1]
         Path(path).write_bytes(self.attachments[name] if "gitee.test" in url else self.bytes[name])
+
+
+class ParallelUploadTests(unittest.TestCase):
+    def test_worker_bounds(self):
+        with patch.dict(module.os.environ, {}, clear=True):
+            self.assertEqual(module.upload_worker_count(), 4)
+        for value, expected in (("0", 1), ("-9", 1), ("1", 1), ("4", 4), ("6", 6), ("99", 6)):
+            with patch.dict(module.os.environ, {"UPLOAD_WORKERS": value}):
+                self.assertEqual(module.upload_worker_count(), expected)
+        with self.assertRaises(module.MirrorError):
+            module.upload_worker_count("invalid")
+
+    def test_workers_have_independent_openers(self):
+        client = module.Mirror("fixture-gh", "fixture-gitee")
+        workers = [client.upload_client() for _ in range(4)]
+        self.assertEqual(len({id(worker.opener) for worker in [client] + workers}), 5)
+
+    def test_parallel_and_failure_waits_without_promotion_or_raw(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                client = FakeClient()
+                barrier = threading.Barrier(4, timeout=5)
+                lock = threading.Lock()
+                started, finished, clients, check_dirs = [], [], [], []
+                failed_name = sorted(module.EXPECTED)[0]
+                upload = client.upload
+
+                def transfer(release_id, name, path):
+                    with lock:
+                        index = len(started)
+                        started.append(name)
+                        check_dirs.append(path.parent)
+                    if index < 4:
+                        barrier.wait()
+                    try:
+                        if fail and name == failed_name:
+                            raise module.MirrorError("synthetic upload failure")
+                        upload(release_id, name, path)
+                    finally:
+                        with lock:
+                            finished.append(name)
+
+                def new_client():
+                    # Distinct facade over the synthetic server's shared state.
+                    worker = FakeClient.__new__(FakeClient)
+                    worker.__dict__ = client.__dict__
+                    clients.append(worker)
+                    return worker
+
+                client.upload = transfer
+                client.require_master = lambda: None
+                from unittest.mock import Mock
+                client.publish_stable_manifest = Mock()
+                with patch.object(client, "upload_client", side_effect=new_client), \
+                     patch.object(module, "Mirror", return_value=client), \
+                     patch.dict(module.os.environ, {"UPLOAD_WORKERS": "4"}):
+                    if fail:
+                        with self.assertRaisesRegex(module.MirrorError, "Parallel asset uploads failed"):
+                            module.mirror_targets("fixture", "fixture", client.tag, TEST_TARGETS[:1])
+                        self.assertEqual(client.promotions, 0)
+                        self.assertTrue(client.gitee["prerelease"])
+                        client.publish_stable_manifest.assert_not_called()
+                    else:
+                        module.mirror_targets("fixture", "fixture", client.tag, TEST_TARGETS[:1])
+                        self.assertEqual(client.promotions, 1)
+                        client.publish_stable_manifest.assert_called_once()
+                self.assertEqual(set(started), module.EXPECTED)
+                self.assertEqual(set(finished), module.EXPECTED)
+                self.assertEqual(len(set(check_dirs)), 9)
+                self.assertEqual(len({id(worker) for worker in clients}), 9)
 
 
 class MirrorTests(unittest.TestCase):
@@ -434,6 +508,12 @@ class BoundedUploadTests(unittest.TestCase):
             self.assertNotIn(secret, str(args))
             self.assertNotIn(secret, output.getvalue() + str(failure))
             self.assertIn('--connect-timeout', args)
+            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 2400)
+            self.assertGreater(module.UPLOAD_WATCHDOG_SECONDS, 2400)
+            for flag, value in (('--max-time', '2400'), ('--speed-limit', '1024'), ('--speed-time', '90')):
+                self.assertEqual(args[args.index(flag) + 1], value)
+            self.assertIn('--http1.1', args)
+            self.assertIn('Expect:', args)
             self.assertIn('--max-time', args)
             self.assertIn('--http1.1', args)
             self.assertTrue(any(args[i:i + 2] == ['--header', 'Expect:']
@@ -467,7 +547,7 @@ class BoundedUploadTests(unittest.TestCase):
         process.kill.assert_not_called()
         failure, process, _ = self.wire([
             module.subprocess.TimeoutExpired('curl', 15), (b'', b'')],
-            clock=[0, 0, 606, 606], alive=True)
+            clock=[0, 0, 2406, 2406], alive=True)
         self.assertIsInstance(failure, module.RetryableUpload)
         process.kill.assert_called_once()
         self.assertEqual(process.communicate.call_count, 2)
@@ -487,7 +567,7 @@ class BoundedUploadTests(unittest.TestCase):
         with patch.object(client, 'upload') as upload, patch.object(module.time, 'sleep'):
             with self.assertRaisesRegex(module.MirrorError, 'remained incomplete'):
                 module.mirror(client, client.tag)
-        self.assertEqual(upload.call_count, module.UPLOAD_ATTEMPTS)
+        self.assertEqual(upload.call_count, module.UPLOAD_ATTEMPTS * len(module.EXPECTED))
         self.assertEqual(client.promotions, 0)
 
     def test_retry_missing_and_lost_response_reconcile_before_resend(self):
