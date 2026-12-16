@@ -382,6 +382,28 @@ class TransportInterruptionTests(unittest.TestCase):
 
 
 class BoundedUploadTests(unittest.TestCase):
+    def test_progress_format_uses_measured_bytes_and_unknown_total(self):
+        line = module.format_upload_progress("owner/repo asset.bin", 512, 1024, 2, 0.0, 2.0)
+        self.assertIn("512 B/1024 B", line)
+        self.assertIn("50.0%", line)
+        self.assertIn("rate=256.0 B/s", line)
+        unknown = module.format_upload_progress("owner/repo asset.bin", 512, None, 1, 0.0, 2.0)
+        self.assertIn("512 B/?", unknown)
+        self.assertIn("unknown", unknown)
+        self.assertNotIn("%", unknown.split("unknown", 1)[1].split("rate", 1)[0])
+
+    def test_progress_parser_never_fabricates_unknown_total(self):
+        self.assertEqual(module.parse_curl_progress(" 42.5%", 200), 85)
+        self.assertIsNone(module.parse_curl_progress(" 42.5%", None))
+
+    def test_upload_process_failure_is_nonzero_and_safe(self):
+        failure, process, output = self.wire([
+            (b"response-secret\n", b"Authorization: Bearer response-secret")], code=7)
+        self.assertIsInstance(failure, module.RetryableUpload)
+        self.assertIn("curl exit 7", str(failure))
+        self.assertNotIn("response-secret", output)
+        process.kill.assert_not_called()
+
     def wire(self, outcomes, code=0, clock=None, alive=False):
         import contextlib
         import io
