@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Canonical stable release tag (vX.Y.Z)
+        description: Canonical release tag (vX.Y.Z or vX.Y.Z-beta.N)
         required: true
         type: string
       replace_existing:
@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   mirror:
-    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && !github.event.release.draft) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

@@ -70,6 +70,77 @@ class FakeClient:
         Path(path).write_bytes(self.attachments[name] if "gitee.test" in url else self.bytes[name])
 
 
+class BetaTests(unittest.TestCase):
+    def beta_client(self):
+        client = FakeClient()
+        client.tag = 'v0.3.7-beta.1'
+        client.source.update(tag_name=client.tag, prerelease=True)
+        for asset in client.source['assets']:
+            asset['browser_download_url'] = client.github_url(asset['name'])
+        client.require_master = lambda: None
+        client.publish_stable_manifest = unittest.mock.Mock(side_effect=AssertionError('stable write'))
+        client.promote_release = unittest.mock.Mock(side_effect=AssertionError('promotion'))
+        return client
+
+    def test_beta_nine_assets_verified_without_promotion_or_master_write(self):
+        client = self.beta_client()
+        download = client.download
+        final = []
+        def checked(url, path):
+            download(url, path)
+            if str(path).endswith('.verified'):
+                final.append(Path(path).name.removesuffix('.verified'))
+        client.download = checked
+        with patch.object(module, 'Mirror', return_value=client):
+            module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
+        self.assertEqual(set(final), module.EXPECTED)
+        self.assertEqual(len(final), 9)
+        self.assertEqual(client.uploads, 9)
+        self.assertEqual(set(client.attachments), module.EXPECTED)
+        self.assertTrue(client.gitee['prerelease'])
+        client.promote_release.assert_not_called()
+        client.publish_stable_manifest.assert_not_called()
+
+    def test_beta_rejects_draft_status_mismatch_and_noncanonical_tags(self):
+        for tag, draft, prerelease in (
+                ('v0.3.7-beta.1', True, True), ('v0.3.7-beta.1', False, False),
+                ('v0.3.7', False, True), ('v0.3.7', True, False),
+                ('v0.3.7-beta.0', False, True), ('v0.3.7-beta.01', False, True),
+                ('v00.3.7-beta.1', False, True), ('v0.3.7-beta.1\n', False, True)):
+            with self.subTest(tag=tag, draft=draft, prerelease=prerelease):
+                client = self.beta_client()
+                client.tag = tag
+                client.source.update(tag_name=tag, draft=draft, prerelease=prerelease)
+                with self.assertRaises(module.MirrorError):
+                    module.mirror(client, tag)
+                self.assertIsNone(client.gitee)
+                self.assertEqual(client.uploads, 0)
+
+    def test_beta_rejects_remote_stable_before_writes_and_after_upload(self):
+        for changed_after_upload in (False, True):
+            with self.subTest(changed_after_upload=changed_after_upload):
+                client = self.beta_client()
+                if not changed_after_upload:
+                    client.gitee = {'id': 42, 'tag_name': client.tag, 'prerelease': False}
+                else:
+                    upload = client.upload
+                    def changed(*args):
+                        upload(*args)
+                        client.gitee['prerelease'] = False
+                    client.upload = changed
+                with self.assertRaisesRegex(module.MirrorError, 'prerelease'):
+                    module.mirror(client, client.tag)
+                if not changed_after_upload:
+                    self.assertEqual(client.uploads, 0)
+                client.promote_release.assert_not_called()
+
+    def test_manifest_direct_call_rejects_beta_without_requests(self):
+        client = module.Mirror('fixture', 'fixture')
+        with patch.object(client, 'request', side_effect=AssertionError('request')):
+            with self.assertRaisesRegex(module.MirrorError, 'master/lynkco-update.json'):
+                client.publish_stable_manifest('v0.3.7-beta.1', ({'prerelease': True}, {}, {}))
+
+
 class ParallelUploadTests(unittest.TestCase):
     def test_worker_bounds(self):
         with patch.dict(module.os.environ, {}, clear=True):
@@ -1032,7 +1103,7 @@ class MultiTargetTests(unittest.TestCase):
     def test_old_tag_does_not_replace_latest_manifest(self):
         client = module.Mirror('gh', 'token')
         with patch.object(module, 'ensure_source_unchanged'), patch.object(client, 'request', return_value={'tag_name': 'v1.0.0'}) as request:
-            client.publish_stable_manifest('v0.2.6', ({}, {}, {}))
+            client.publish_stable_manifest('v0.2.6', ({'prerelease': False}, {}, {}))
         self.assertEqual(request.call_count, 1)
 
 

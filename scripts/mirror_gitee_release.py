@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Mirror one verified, stable GitHub release to the configured Gitee repository.
+"""Mirror one verified stable or Beta GitHub release to the configured Gitee repository.
 
-Only a complete, download-verified Gitee release is promoted from prerelease.
+Only a complete, download-verified stable release is promoted from prerelease.
+Beta releases remain prereleases and never publish the stable manifest.
 Credentials are read from the environment and never included in diagnostics.
 """
 
@@ -38,7 +39,7 @@ EXPECTED = frozenset({
     "lynkco-update.json",
     "SHA256SUMS.txt",
 })
-TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z")
+TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
 UPLOAD_TOTAL_SECONDS = 2400
@@ -172,6 +173,8 @@ class Mirror:
 
     def publish_stable_manifest(self, tag, prepared, dry_run=False):
         source, paths, assets = prepared
+        if "-beta." in tag or source.get("prerelease") is not False:
+            raise MirrorError("Prerelease cannot publish master/lynkco-update.json")
         # Never download a new, potentially changed manifest after release verification.
         ensure_source_unchanged(self, tag, source)
         latest = self.request(f"https://api.github.com/repos/{SOURCE}/releases/latest",
@@ -511,10 +514,11 @@ def parallel_assets(names, workers, operation, stage):
 def prepare_source(client, tag, directory, upload_workers=None):
     upload_workers = upload_worker_count() if upload_workers is None else upload_workers
     if not TAG.fullmatch(tag):
-        raise MirrorError("Only canonical stable vX.Y.Z tags are supported")
+        raise MirrorError("Only canonical vX.Y.Z or vX.Y.Z-beta.N tags are supported")
     source = client.github_release(tag)
-    if not source or source.get("tag_name") != tag or source.get("draft") or source.get("prerelease"):
-        raise MirrorError("GitHub stable published release is unavailable")
+    if (not source or source.get("tag_name") != tag or source.get("draft") is not False
+            or source.get("prerelease") is not ("-beta." in tag)):
+        raise MirrorError("GitHub published release tag/prerelease status mismatch or draft")
     assets = github_assets(source)
     paths = {name: Path(directory) / name for name in EXPECTED}
     def download_source(name):
@@ -600,7 +604,10 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
     upload_workers = upload_worker_count()
     with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
         source, paths, assets = prepared or prepare_source(client, tag, directory, upload_workers)
+        beta = "-beta." in tag
         destination = client.gitee_release(tag)
+        if beta and destination and destination.get("prerelease") is not True:
+            raise MirrorError("Beta Gitee release must remain prerelease; refusing writes")
         # Preflight every managed existing attachment before any target mutation.
         attachments = release_attachments(destination or {})
         preflight = {}
@@ -632,6 +639,8 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
             destination = client.create_release(tag, source)
         if not destination or destination.get("tag_name") != tag or not destination.get("id"):
             raise MirrorError("Gitee release creation or lookup returned an invalid release")
+        if beta and destination.get("prerelease") is not True:
+            raise MirrorError("Beta Gitee release creation did not retain prerelease")
         release_id = destination["id"]
         pending = sorted(set(conflicts) | (EXPECTED - attachments.keys()))
         failures = []
@@ -678,9 +687,14 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
             download_gitee(worker, attachments[name], checked, name)
             if sha256(checked) != assets[name][1]:
                 raise MirrorError(f"Gitee download SHA256 mismatch: {name}")
+            log(f"Asset {name}: final SHA256 verified={assets[name][1]}", flush=True)
         parallel_assets(attachments, upload_workers, verify_final, "final SHA256 verification")
         ensure_source_unchanged(client, tag, source)
-        if destination.get("prerelease"):
+        if beta:
+            if destination.get("prerelease") is not True:
+                raise MirrorError("Beta Gitee release no longer prerelease")
+            log(f"Beta {tag}: retained prerelease=true; promotion skipped", flush=True)
+        elif destination.get("prerelease"):
             client.promote_release(release_id, tag, source)
             final = client.gitee_release(tag)
             if not final or final.get("prerelease") or final.get("id") != release_id:
@@ -727,7 +741,9 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
             verified_clients.append((label, client))
             log(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
         # Do not advance a raw feed if any release failed verification.
-        if not failures or dry_run:
+        if "-beta." in tag:
+            log(f"Skip stable manifest for Beta {tag}: master/lynkco-update.json must remain unchanged", flush=True)
+        elif not failures or dry_run:
             for label, client in verified_clients:
                 try:
                     client.publish_stable_manifest(tag, prepared, dry_run=dry_run)
