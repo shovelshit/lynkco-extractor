@@ -45,7 +45,7 @@ MANAGED = EXPECTED | {WINDOWS_MSI, WINDOWS_USER_ZIP}
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
-UPLOAD_TOTAL_SECONDS = 360
+UPLOAD_TOTAL_SECONDS = 3600
 UPLOAD_WATCHDOG_SECONDS = UPLOAD_TOTAL_SECONDS + 5
 UPLOAD_WORKERS = 2
 LOG_LOCK = threading.Lock()
@@ -342,7 +342,7 @@ class Mirror:
                    '--http1.1', '--header', 'Expect:', '--progress-bar',
                    '--connect-timeout', str(UPLOAD_CONNECT_SECONDS),
                    '--max-time', str(UPLOAD_TOTAL_SECONDS),
-                   '--speed-limit', '10240', '--speed-time', '90', '--config', '-',
+                   '--speed-limit', '5120', '--speed-time', '120', '--config', '-',
                    '--form', f'file=@"{Path(path).resolve()}";filename="{name}"',
                    '--header', 'Accept: application/json',
                    '--user-agent', 'lynkco-release-mirror/2',
