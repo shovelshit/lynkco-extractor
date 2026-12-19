@@ -14,9 +14,10 @@ TEST_TARGETS = (('shovelshit', 'lynkco-extractor'), ('test-team', 'mirror-fixtur
 
 
 class FakeClient:
-    def __init__(self):
-        self.tag = "v0.2.6"
-        self.bytes = {name: name.encode() for name in module.EXPECTED - {"SHA256SUMS.txt"}}
+    def __init__(self, tag="v0.2.6"):
+        self.tag = tag
+        self.expected = module.expected_assets(tag)
+        self.bytes = {name: name.encode() for name in self.expected - {"SHA256SUMS.txt"}}
         self.bytes["SHA256SUMS.txt"] = "".join(
             hashlib.sha256(self.bytes[name]).hexdigest() + "  " + name + "\n"
             for name in sorted(self.bytes)
@@ -45,7 +46,7 @@ class FakeClient:
         if self.gitee is None:
             return None
         return {**self.gitee, "assets": [
-            {"id": sorted(module.EXPECTED).index(name) + 1 if name in module.EXPECTED else 999,
+            {"id": sorted(self.expected).index(name) + 1 if name in self.expected else 999,
              "name": name, "browser_download_url": "https://gitee.test/" + name}
             for name in self.attachments]}
 
@@ -361,8 +362,48 @@ class MirrorTests(unittest.TestCase):
         old_assets = client.source["assets"]
         for asset in old_assets:
             asset["name"] = asset["name"].replace(".dmg", ".zip")
-        with self.assertRaisesRegex(module.MirrorError, "eight expected"):
+        with self.assertRaisesRegex(module.MirrorError, "8 expected"):
             module.github_assets(client.source)
+
+    def test_release_asset_formats_by_tag(self):
+        for tag, installer, count in (
+            ("v0.3.8", module.WINDOWS_EXE, 9),
+            ("v0.3.9", module.WINDOWS_EXE, 8),
+            ("v0.3.10", module.WINDOWS_EXE, 8),
+            ("v0.3.11", module.WINDOWS_EXE, 8),
+            ("v0.3.12", module.WINDOWS_MSI, 8),
+            ("v0.3.13", module.WINDOWS_MSI, 8),
+            ("v1.0.0", module.WINDOWS_MSI, 8),
+        ):
+            with self.subTest(tag=tag):
+                client = FakeClient(tag)
+                self.assertEqual(len(client.expected), count)
+                self.assertIn(installer, client.expected)
+                self.assertEqual(len(module.parse_sums(client.bytes["SHA256SUMS.txt"], client.expected)), count - 1)
+                self.assertEqual(module.mirror(client, tag), 42)
+                self.assertEqual(set(client.attachments), client.expected)
+                self.assertEqual(client.uploads, count)
+                self.assertEqual(module.mirror(client, tag), 42)
+                self.assertEqual(client.uploads, count)
+                self.assertEqual(client.promotions, 1)
+
+    def test_msi_rejects_legacy_exe_and_extra_user_zip(self):
+        client = FakeClient("v0.3.12")
+        msi = next(asset for asset in client.source["assets"] if asset["name"] == module.WINDOWS_MSI)
+        msi["name"] = module.WINDOWS_EXE
+        with self.assertRaisesRegex(module.MirrorError, "8 expected"):
+            module.github_assets(client.source)
+        old_sums = FakeClient("v0.3.11").bytes["SHA256SUMS.txt"]
+        with self.assertRaisesRegex(module.MirrorError, "expected 7 files"):
+            module.parse_sums(old_sums, client.expected)
+        client = FakeClient("v0.3.12")
+        client.create_release(client.tag, client.source)
+        client.attachments[module.WINDOWS_EXE] = b"retired"
+        with self.assertRaisesRegex(module.MirrorError, "retired attachments"):
+            module.mirror(client, client.tag)
+        self.assertEqual(client.uploads, 0)
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertEqual(set(client.attachments), client.expected)
 
     def test_complete_then_idempotent(self):
         client = FakeClient()
@@ -425,7 +466,7 @@ class MirrorTests(unittest.TestCase):
             with self.assertRaisesRegex(module.MirrorError, "canonical"):
                 module.mirror(client, tag)
         with self.assertRaisesRegex(module.MirrorError, "duplicate"):
-            module.parse_sums(b"0" * 64 + b"  same\n" + b"0" * 64 + b"  same\n")
+            module.parse_sums(b"0" * 64 + b"  same\n" + b"0" * 64 + b"  same\n", module.EXPECTED)
 
 
 class ReplacementTests(unittest.TestCase):

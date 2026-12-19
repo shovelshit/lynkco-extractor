@@ -38,7 +38,10 @@ EXPECTED = frozenset({
     "lynkco-update.json",
     "SHA256SUMS.txt",
 })
-RETIRED = frozenset({"lynkco-gui-windows-amd64.zip"})
+WINDOWS_EXE = "lynkco-gui-windows-amd64.exe"
+WINDOWS_MSI = "lynkco-installer-windows-amd64.msi"
+WINDOWS_USER_ZIP = "lynkco-gui-windows-amd64.zip"
+MANAGED = EXPECTED | {WINDOWS_MSI, WINDOWS_USER_ZIP}
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
@@ -100,6 +103,17 @@ class RetryableUpload(MirrorError):
     pass
 
 
+def expected_assets(tag):
+    if not isinstance(tag, str) or not TAG.fullmatch(tag):
+        raise MirrorError("Only canonical vX.Y.Z or vX.Y.Z-beta.N tags are supported")
+    version = tuple(map(int, tag[1:].split("-beta.", 1)[0].split(".")))
+    if version >= (0, 3, 12):
+        return (EXPECTED - {WINDOWS_EXE}) | {WINDOWS_MSI}
+    if tag == "v0.3.8":
+        return EXPECTED | {WINDOWS_USER_ZIP}
+    return EXPECTED
+
+
 def sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -108,7 +122,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def parse_sums(data):
+def parse_sums(data, expected):
     try:
         lines = data.decode("ascii").splitlines()
     except UnicodeDecodeError as exc:
@@ -119,8 +133,8 @@ def parse_sums(data):
         if not match or match[2] in result:
             raise MirrorError("SHA256SUMS.txt contains a malformed or duplicate entry")
         result[match[2]] = match[1].lower()
-    if set(result) != EXPECTED - {"SHA256SUMS.txt"}:
-        raise MirrorError("SHA256SUMS.txt does not list exactly the expected seven files")
+    if set(result) != expected - {"SHA256SUMS.txt"}:
+        raise MirrorError(f"SHA256SUMS.txt does not list exactly the expected {len(expected) - 1} files")
     return result
 
 
@@ -304,7 +318,7 @@ class Mirror:
     def upload(self, release_id, name, path):
         # curl streams the file and enforces both connection and wall-clock limits.
         # Pass authentication only through an anonymous pipe, never argv or disk.
-        if name not in EXPECTED:
+        if name not in MANAGED:
             raise MirrorError("Refusing upload of unmanaged filename")
         def quote_config(value):
             return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace(
@@ -400,10 +414,11 @@ class Mirror:
 
 
 def github_assets(source):
+    expected = expected_assets(source.get("tag_name"))
     assets = source.get("assets") or []
     names = [asset.get("name") for asset in assets]
-    if len(names) != len(EXPECTED) or set(names) != EXPECTED:
-        raise MirrorError("GitHub release must contain exactly the eight expected assets")
+    if len(names) != len(expected) or set(names) != expected:
+        raise MirrorError(f"GitHub release must contain exactly the {len(expected)} expected assets for {source['tag_name']}")
     result = {}
     for asset in assets:
         name = asset["name"]
@@ -419,25 +434,27 @@ def github_assets(source):
     return result
 
 
-def release_attachments(release):
+def release_attachments(release, tag):
     # Gitee also includes generated source archives in assets. Only actual
     # release attachments have one of our exact filenames.
+    expected = expected_assets(tag)
     result = {}
     for asset in release.get("assets") or []:
         name = asset.get("name")
-        if name in EXPECTED:
+        if name in expected:
             if name in result or not asset.get("browser_download_url"):
                 raise MirrorError(f"Duplicate or invalid Gitee attachment: {name}")
             result[name] = asset["browser_download_url"]
     return result
 
 
-def retired_attachments(release):
+def retired_attachments(release, tag):
     """Return explicitly retired managed attachments that must be removed."""
+    retired = MANAGED - expected_assets(tag)
     result = {}
     for asset in release.get("assets") or []:
         name = asset.get("name")
-        if name in RETIRED:
+        if name in retired:
             if name in result or asset.get("id") is None:
                 raise MirrorError(f"Duplicate or invalid retired Gitee attachment: {name}")
             result[name] = asset
@@ -448,12 +465,12 @@ def remove_retired_attachments(client, tag, release_id):
     current = client.gitee_release(tag)
     if not current or current.get("id") != release_id:
         raise MirrorError("Gitee release changed before retired attachment cleanup")
-    for name, asset in sorted(retired_attachments(current).items()):
+    for name, asset in sorted(retired_attachments(current, tag).items()):
         client.delete_attachment(release_id, asset["id"])
         remaining = client.gitee_release(tag)
         if not remaining or remaining.get("id") != release_id:
             raise MirrorError("Gitee release changed during retired attachment cleanup")
-        if name in retired_attachments(remaining):
+        if name in retired_attachments(remaining, tag):
             raise MirrorError(f"Retired Gitee attachment was not removed: {name}")
         log(f"Removed retired Gitee attachment: {name}", flush=True)
 
@@ -476,7 +493,7 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
         release = client.gitee_release(tag)
         if not release or release.get("id") != release_id:
             raise MirrorError(f"Gitee release changed while uploading {name}")
-        existing = release_attachments(release).get(name)
+        existing = release_attachments(release, tag).get(name)
         if not existing:
             return False
         checked = path.with_suffix(path.suffix + ".retry-check")
@@ -546,7 +563,7 @@ def prepare_source(client, tag, directory, upload_workers=None):
             or source.get("prerelease") is not ("-beta." in tag)):
         raise MirrorError("GitHub published release tag/prerelease status mismatch or draft")
     assets = github_assets(source)
-    paths = {name: Path(directory) / name for name in EXPECTED}
+    paths = {name: Path(directory) / name for name in assets}
     def download_source(name):
         worker = client.upload_client()
         url, digest = assets[name]
@@ -556,7 +573,7 @@ def prepare_source(client, tag, directory, upload_workers=None):
             raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
         log(f"Source asset {name}: verified SHA256={digest}", flush=True)
     parallel_assets(assets, upload_workers, download_source, "source downloads")
-    sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes())
+    sums = parse_sums(paths["SHA256SUMS.txt"].read_bytes(), expected_assets(tag))
     for name, digest in sums.items():
         if sha256(paths[name]) != digest:
             raise MirrorError(f"SHA256SUMS.txt mismatch: {name}")
@@ -570,7 +587,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
     current = client.gitee_release(tag)
     if not current or current.get("id") != release_id:
         raise MirrorError("Gitee release changed before replacement")
-    attachments = release_attachments(current)
+    attachments = release_attachments(current, tag)
     url = attachments.get(name)
     if not url:
         upload_with_retry(client, tag, release_id, name, path, digest)
@@ -588,7 +605,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
     try:
         client.delete_attachment(release_id, asset.get("id"))
         remaining = client.gitee_release(tag)
-        if not remaining or remaining.get("id") != release_id or name in release_attachments(remaining):
+        if not remaining or remaining.get("id") != release_id or name in release_attachments(remaining, tag):
             raise MirrorError(f"Gitee deletion not confirmed: {name}")
         # After deletion, an interrupted upload must be reconciled first. If
         # actually missing, restore old bytes rather than repeatedly writing new.
@@ -599,7 +616,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
             remaining = client.gitee_release(tag)
             if not remaining or remaining.get("id") != release_id:
                 raise MirrorError("Gitee release changed during recovery")
-            url = release_attachments(remaining).get(name)
+            url = release_attachments(remaining, tag).get(name)
             if url:
                 checked = path.with_suffix(path.suffix + ".recovery-check")
                 download_gitee(client, url, checked, name)
@@ -612,7 +629,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
                 remaining = client.gitee_release(tag)
                 if not remaining or remaining.get("id") != release_id:
                     raise MirrorError("Gitee release changed after recovery")
-                url = release_attachments(remaining).get(name)
+                url = release_attachments(remaining, tag).get(name)
                 if not url:
                     raise MirrorError("Restored attachment missing")
                 checked = path.with_suffix(path.suffix + ".restore-check")
@@ -630,17 +647,18 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
     upload_workers = upload_worker_count()
     with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
         source, paths, assets = prepared or prepare_source(client, tag, directory, upload_workers)
+        expected = expected_assets(tag)
         beta = "-beta." in tag
         destination = client.gitee_release(tag)
         if beta and destination and destination.get("prerelease") is not True:
             raise MirrorError("Beta Gitee release must remain prerelease; refusing writes")
-        retired = retired_attachments(destination or {})
+        retired = retired_attachments(destination or {}, tag)
         if retired and not replace_existing:
             raise MirrorError("Gitee release contains retired attachments: " +
                               ", ".join(sorted(retired)) +
                               "; dispatch with replace_existing=true to remove them")
         # Preflight every managed existing attachment before any target mutation.
-        attachments = release_attachments(destination or {})
+        attachments = release_attachments(destination or {}, tag)
         preflight = {}
         preflight_lock = threading.Lock()
 
@@ -659,7 +677,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         parallel_assets(attachments, upload_workers, check_existing, "preflight downloads")
         conflicts = sorted(name for name in attachments if preflight[name][3] != assets[name][1])
         log(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
-              f"add {len(EXPECTED - attachments.keys())}, replace {len(conflicts)}", flush=True)
+              f"add {len(expected - attachments.keys())}, replace {len(conflicts)}", flush=True)
         if conflicts and not replace_existing:
             raise MirrorError("Existing Gitee attachment has different bytes: " + ", ".join(conflicts) +
                               "; dispatch with replace_existing=true after reviewing GitHub assets")
@@ -675,7 +693,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         release_id = destination["id"]
         if retired:
             remove_retired_attachments(client, tag, release_id)
-        pending = sorted(set(conflicts) | (EXPECTED - attachments.keys()))
+        pending = sorted(set(conflicts) | (expected - attachments.keys()))
         failures = []
 
         def upload_asset(name):
@@ -710,8 +728,8 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         destination = client.gitee_release(tag)
         if not destination or destination.get("id") != release_id:
             raise MirrorError("Gitee release disappeared after upload")
-        attachments = release_attachments(destination)
-        if set(attachments) != EXPECTED:
+        attachments = release_attachments(destination, tag)
+        if set(attachments) != expected:
             raise MirrorError("Gitee release attachment list is incomplete")
         def verify_final(name):
             worker = client.upload_client()
