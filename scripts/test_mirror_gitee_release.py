@@ -63,7 +63,9 @@ class FakeClient:
 
     def delete_attachment(self, release_id, attachment_id):
         self.deletions.append(attachment_id)
-        del self.attachments[sorted(module.EXPECTED)[attachment_id - 1]]
+        asset = next(asset for asset in self.gitee_release(self.tag)['assets']
+                     if asset['id'] == attachment_id)
+        del self.attachments[asset['name']]
 
     def download(self, url, path):
         name = url.rsplit("/", 1)[-1]
@@ -82,7 +84,7 @@ class BetaTests(unittest.TestCase):
         client.promote_release = unittest.mock.Mock(side_effect=AssertionError('promotion'))
         return client
 
-    def test_beta_nine_assets_verified_without_promotion_or_master_write(self):
+    def test_beta_eight_assets_verified_without_promotion_or_master_write(self):
         client = self.beta_client()
         download = client.download
         final = []
@@ -94,8 +96,8 @@ class BetaTests(unittest.TestCase):
         with patch.object(module, 'Mirror', return_value=client):
             module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
         self.assertEqual(set(final), module.EXPECTED)
-        self.assertEqual(len(final), 9)
-        self.assertEqual(client.uploads, 9)
+        self.assertEqual(len(final), 8)
+        self.assertEqual(client.uploads, 8)
         self.assertEqual(set(client.attachments), module.EXPECTED)
         self.assertTrue(client.gitee['prerelease'])
         client.promote_release.assert_not_called()
@@ -160,7 +162,7 @@ class ParallelUploadTests(unittest.TestCase):
         for fail in (False, True):
             with self.subTest(fail=fail):
                 client = FakeClient()
-                barrier = threading.Barrier(9, timeout=5)
+                barrier = threading.Barrier(len(module.EXPECTED), timeout=5)
                 lock = threading.Lock()
                 started, finished, clients, check_dirs = [], [], [], []
                 failed_name = sorted(module.EXPECTED)[0]
@@ -205,8 +207,8 @@ class ParallelUploadTests(unittest.TestCase):
                         client.publish_stable_manifest.assert_called_once()
                 self.assertEqual(set(started), module.EXPECTED)
                 self.assertEqual(set(finished), module.EXPECTED)
-                self.assertEqual(len(set(check_dirs)), 9)
-                self.assertEqual(len({id(worker) for worker in clients}), 18 if fail else 27)
+                self.assertEqual(len(set(check_dirs)), 8)
+                self.assertEqual(len({id(worker) for worker in clients}), 16 if fail else 24)
 
 
 class ParallelDownloadTests(unittest.TestCase):
@@ -219,7 +221,7 @@ class ParallelDownloadTests(unittest.TestCase):
                     if stage != 'source':
                         client.create_release(client.tag, client.source)
                         client.attachments = dict(client.bytes)
-                    barrier = threading.Barrier(9, timeout=5)
+                    barrier = threading.Barrier(len(module.EXPECTED), timeout=5)
                     lock = threading.Lock()
                     started, finished, workers = [], [], []
                     download = client.download
@@ -272,7 +274,7 @@ class ParallelDownloadTests(unittest.TestCase):
                             client.publish_stable_manifest.assert_called_once()
                     self.assertEqual(set(started), module.EXPECTED)
                     self.assertEqual(set(finished), module.EXPECTED)
-                    self.assertEqual(len({id(worker) for worker in workers}), 9)
+                    self.assertEqual(len({id(worker) for worker in workers}), len(module.EXPECTED))
 
     def test_mirror_reuses_preflight_without_redownloading_old_bytes(self):
         client = FakeClient()
@@ -291,7 +293,7 @@ class ParallelDownloadTests(unittest.TestCase):
             module.mirror(client, client.tag, replace_existing=True)
         self.assertEqual(sorted(old_downloads), [(name, '.gitee') for name in sorted(module.EXPECTED)])
         self.assertEqual(client.attachments, client.bytes)
-        self.assertEqual(len(client.deletions), 9)
+        self.assertEqual(len(client.deletions), 8)
 
     def test_replacement_cache_identity_fallback_and_standalone_compatibility(self):
         name = 'lynkco-update.json'
@@ -340,8 +342,17 @@ class ParallelDownloadTests(unittest.TestCase):
 
 
 class MirrorTests(unittest.TestCase):
+    def test_replace_existing_removes_retired_windows_zip(self):
+        client = FakeClient()
+        client.create_release(client.tag, client.source)
+        client.attachments['lynkco-gui-windows-amd64.zip'] = b'retired'
+        module.mirror(client, client.tag, replace_existing=True)
+        self.assertNotIn('lynkco-gui-windows-amd64.zip', client.attachments)
+        self.assertEqual(set(client.attachments), module.EXPECTED)
+        self.assertEqual(len(client.deletions), 1)
+
     def test_macos_installers_are_dmg_and_updates_remain_zip(self):
-        self.assertEqual(len(module.EXPECTED), 9)
+        self.assertEqual(len(module.EXPECTED), 8)
         for arch in ("arm64", "amd64"):
             self.assertIn(f"lynkco-gui-darwin-{arch}.dmg", module.EXPECTED)
             self.assertNotIn(f"lynkco-gui-darwin-{arch}.zip", module.EXPECTED)
@@ -350,16 +361,16 @@ class MirrorTests(unittest.TestCase):
         old_assets = client.source["assets"]
         for asset in old_assets:
             asset["name"] = asset["name"].replace(".dmg", ".zip")
-        with self.assertRaisesRegex(module.MirrorError, "nine expected"):
+        with self.assertRaisesRegex(module.MirrorError, "eight expected"):
             module.github_assets(client.source)
 
     def test_complete_then_idempotent(self):
         client = FakeClient()
         self.assertEqual(module.mirror(client, client.tag), 42)
-        self.assertEqual(client.uploads, 9)
+        self.assertEqual(client.uploads, 8)
         self.assertEqual(client.promotions, 1)
         self.assertEqual(module.mirror(client, client.tag), 42)
-        self.assertEqual(client.uploads, 9)
+        self.assertEqual(client.uploads, 8)
         self.assertEqual(client.promotions, 1)
 
     def test_reconciles_upload_timeout_before_retrying(self):
@@ -382,7 +393,7 @@ class MirrorTests(unittest.TestCase):
                 with patch.object(module.time, "sleep"):
                     self.assertEqual(module.mirror(client, client.tag), 42)
                 self.assertEqual(len(attempts), 1 if accepted else 2)
-                self.assertEqual(client.uploads, 9)
+                self.assertEqual(client.uploads, 8)
 
     def test_existing_mismatch_is_never_clobbered(self):
         client = FakeClient()
@@ -405,7 +416,7 @@ class MirrorTests(unittest.TestCase):
         client.create_release(client.tag, client.source)
         client.gitee["prerelease"] = False
         module.mirror(client, client.tag)
-        self.assertEqual(client.uploads, 9)
+        self.assertEqual(client.uploads, 8)
         self.assertEqual(client.promotions, 0)
 
     def test_tag_and_sum_validation(self):
@@ -837,7 +848,7 @@ class BoundedUploadTests(unittest.TestCase):
             with self.assertRaisesRegex(module.MirrorError, 'one asset rejected'):
                 module.mirror_targets('synthetic', 'synthetic', clients[0].tag, TEST_TARGETS)
         self.assertEqual(clients[0].promotions, 0)
-        self.assertEqual(clients[1].uploads, 9)
+        self.assertEqual(clients[1].uploads, 8)
         self.assertEqual(clients[1].promotions, 1)
 
     def test_partial_run_keeps_completed_assets_and_rerun_only_uploads_missing(self):
@@ -988,7 +999,7 @@ class MultiTargetTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(module.MirrorError):
                 module.parse_targets(value)
 
-    def test_default_target_receives_nine_assets_and_stable_manifest(self):
+    def test_default_target_receives_eight_assets_and_stable_manifest(self):
         clients = []
         def factory(gh, token, target):
             client = FakeClient()
@@ -1003,7 +1014,7 @@ class MultiTargetTests(unittest.TestCase):
         self.assertEqual(len(clients), 1)
         for target, client in clients:
             self.assertEqual(set(client.attachments), module.EXPECTED)
-            self.assertEqual(client.uploads, 9)
+            self.assertEqual(client.uploads, 8)
             self.assertEqual(client.promotions, 1)
             self.assertEqual(client.manifests, ['v0.2.6'])
 
@@ -1022,7 +1033,7 @@ class MultiTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(module.MirrorError, 'shovelshit/lynkco-extractor: initialize master'):
                 module.mirror_targets('gh', 'token', 'v0.2.6', TEST_TARGETS)
         self.assertEqual(clients[0].uploads, 0)
-        self.assertEqual(clients[1].uploads, 9)
+        self.assertEqual(clients[1].uploads, 8)
 
     def test_raw_phase_waits_for_both_releases_and_skips_on_failure(self):
         for fail in (False, True):

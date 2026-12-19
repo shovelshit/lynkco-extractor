@@ -30,7 +30,6 @@ SOURCE = "shovelshit/lynkco-extractor"
 DEFAULT_TARGETS = (("shovelshit", "lynkco-extractor"),)
 EXPECTED = frozenset({
     "lynkco-gui-windows-amd64.exe",
-    "lynkco-gui-windows-amd64.zip",
     "lynkco-gui-darwin-arm64.dmg",
     "lynkco-gui-darwin-amd64.dmg",
     "lynkco-update-windows-amd64.zip",
@@ -39,6 +38,7 @@ EXPECTED = frozenset({
     "lynkco-update.json",
     "SHA256SUMS.txt",
 })
+RETIRED = frozenset({"lynkco-gui-windows-amd64.zip"})
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
@@ -120,7 +120,7 @@ def parse_sums(data):
             raise MirrorError("SHA256SUMS.txt contains a malformed or duplicate entry")
         result[match[2]] = match[1].lower()
     if set(result) != EXPECTED - {"SHA256SUMS.txt"}:
-        raise MirrorError("SHA256SUMS.txt does not list exactly the expected eight files")
+        raise MirrorError("SHA256SUMS.txt does not list exactly the expected seven files")
     return result
 
 
@@ -403,7 +403,7 @@ def github_assets(source):
     assets = source.get("assets") or []
     names = [asset.get("name") for asset in assets]
     if len(names) != len(EXPECTED) or set(names) != EXPECTED:
-        raise MirrorError("GitHub release must contain exactly the nine expected assets")
+        raise MirrorError("GitHub release must contain exactly the eight expected assets")
     result = {}
     for asset in assets:
         name = asset["name"]
@@ -430,6 +430,32 @@ def release_attachments(release):
                 raise MirrorError(f"Duplicate or invalid Gitee attachment: {name}")
             result[name] = asset["browser_download_url"]
     return result
+
+
+def retired_attachments(release):
+    """Return explicitly retired managed attachments that must be removed."""
+    result = {}
+    for asset in release.get("assets") or []:
+        name = asset.get("name")
+        if name in RETIRED:
+            if name in result or asset.get("id") is None:
+                raise MirrorError(f"Duplicate or invalid retired Gitee attachment: {name}")
+            result[name] = asset
+    return result
+
+
+def remove_retired_attachments(client, tag, release_id):
+    current = client.gitee_release(tag)
+    if not current or current.get("id") != release_id:
+        raise MirrorError("Gitee release changed before retired attachment cleanup")
+    for name, asset in sorted(retired_attachments(current).items()):
+        client.delete_attachment(release_id, asset["id"])
+        remaining = client.gitee_release(tag)
+        if not remaining or remaining.get("id") != release_id:
+            raise MirrorError("Gitee release changed during retired attachment cleanup")
+        if name in retired_attachments(remaining):
+            raise MirrorError(f"Retired Gitee attachment was not removed: {name}")
+        log(f"Removed retired Gitee attachment: {name}", flush=True)
 
 
 
@@ -608,6 +634,11 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         destination = client.gitee_release(tag)
         if beta and destination and destination.get("prerelease") is not True:
             raise MirrorError("Beta Gitee release must remain prerelease; refusing writes")
+        retired = retired_attachments(destination or {})
+        if retired and not replace_existing:
+            raise MirrorError("Gitee release contains retired attachments: " +
+                              ", ".join(sorted(retired)) +
+                              "; dispatch with replace_existing=true to remove them")
         # Preflight every managed existing attachment before any target mutation.
         attachments = release_attachments(destination or {})
         preflight = {}
@@ -642,6 +673,8 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         if beta and destination.get("prerelease") is not True:
             raise MirrorError("Beta Gitee release creation did not retain prerelease")
         release_id = destination["id"]
+        if retired:
+            remove_retired_attachments(client, tag, release_id)
         pending = sorted(set(conflicts) | (EXPECTED - attachments.keys()))
         failures = []
 

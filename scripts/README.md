@@ -3,8 +3,8 @@
 `mirror_gitee_release.py` mirrors one complete, published stable GitHub release
 from `shovelshit/lynkco-extractor` to the single Gitee repository
 `shovelshit/lynkco-extractor`.
-Only the nine exact names in `EXPECTED` are managed. Other attachments and other
-versions are never deleted. Use Actions for releases and repairs, not browser uploads.
+Only the eight exact names in `EXPECTED` are managed. The retired `lynkco-gui-windows-amd64.zip` attachment is removed when
+`replace_existing=true`. Other attachments and other versions are never deleted. Use Actions for releases and repairs, not browser uploads.
 
 ## Credentials and triggering
 
@@ -15,7 +15,7 @@ Do not put its value in workflow files, inputs, shell commands, logs or artifact
 not read, export or rotate the Gitee secret. The token needs write permissions for
 this Gitee repository (including organization permissions).
 
-For a **new version**, first finish uploading all nine GitHub assets, including
+For a **new version**, first finish uploading all eight GitHub assets, including
 `lynkco-update.json` and `SHA256SUMS.txt`, to a draft release; then publish it as a
 stable release. The `release: published` event automatically mirrors it. A missing,
 extra, uploading, malformed or checksum-invalid asset blocks all Gitee writes.
@@ -44,7 +44,7 @@ without deleting/recreating the release or changing its stable status.
 
 ## Integrity, replacement and recovery
 
-The target uses one locally downloaded GitHub snapshot: nine GitHub SHA256
+The target uses one locally downloaded GitHub snapshot: eight GitHub SHA256
 metadata digests plus the exact eight-entry `SHA256SUMS.txt` are verified before
 writes. The script rechecks source asset identity (including IDs and timestamps)
 after download, before changes, and before promotion/feed updates. An in-progress
@@ -86,7 +86,7 @@ than another new-file attempt. Unknown remote state stops writes and fails the r
 without deleting or blindly overwriting anything. A failed release stage never
 advances the raw feed; rerun after the transport is healthy to finish repair.
 
-Each target's nine final attachments are freshly enumerated and fully downloaded
+Each target's eight final attachments are freshly enumerated and fully downloaded
 and hashed before promotion. Only after release verification passes does the
 script attempt the root `lynkco-update.json` feed, using the same verified
 manifest bytes. It checks GitHub latest before writing, uses Gitee contents SHA
@@ -151,7 +151,7 @@ After independent testing, acceptance and an authorized workflow publication,
 first dispatch with `dry_run=true` against an existing complete stable tag; inspect
 the target plan and raw diagnostics. This does not verify write permissions or
 replacement behavior. Next use a fully synchronized tag with
-`replace_existing=false,dry_run=false`: it should verify all nine attachments and
+`replace_existing=false,dry_run=false`: it should verify all eight attachments and
 the raw file without uploading or deleting (a mismatched latest raw may still be
 repaired, so inspect preflight first). For real replacement behavior, use separately
 authorized disposable Gitee repositories and synthetic releases, never delete or
