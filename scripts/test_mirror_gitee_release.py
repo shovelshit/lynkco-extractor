@@ -826,9 +826,9 @@ class BoundedUploadTests(unittest.TestCase):
             self.assertNotIn(secret, str(args))
             self.assertNotIn(secret, output.getvalue() + str(failure))
             self.assertIn('--connect-timeout', args)
-            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 180)
-            self.assertEqual(module.UPLOAD_WATCHDOG_SECONDS, 185)
-            for flag, value in (('--max-time', '180'), ('--speed-limit', '51200'), ('--speed-time', '30')):
+            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 360)
+            self.assertEqual(module.UPLOAD_WATCHDOG_SECONDS, 365)
+            for flag, value in (('--max-time', '360'), ('--speed-limit', '10240'), ('--speed-time', '90')):
                 self.assertEqual(args[args.index(flag) + 1], value)
             self.assertIn('--http1.1', args)
             self.assertIn('Expect:', args)
@@ -856,18 +856,18 @@ class BoundedUploadTests(unittest.TestCase):
         self.assertIsNone(failure)
 
     def test_heartbeat_and_watchdog_kill_process(self):
-        self.assertEqual(module.UPLOAD_HEARTBEAT_SECONDS, 60)
+        self.assertEqual(module.UPLOAD_HEARTBEAT_SECONDS, 30)
         failure, process, output = self.wire([
-            module.subprocess.TimeoutExpired('curl', 60), (b'\n201', b'')],
-            clock=[0, 0, 60, 60, 60])
+            module.subprocess.TimeoutExpired('curl', 30), (b'\n201', b'')],
+            clock=[0, 0, 30, 30, 30])
         self.assertIsNone(failure)
         self.assertEqual(output.count('Upload progress'), 1)
-        self.assertEqual(process.communicate.call_args_list[0].kwargs['timeout'], 60)
+        self.assertEqual(process.communicate.call_args_list[0].kwargs['timeout'], 30)
         self.assertIsNone(process.communicate.call_args_list[1].kwargs['input'])
         process.kill.assert_not_called()
         failure, process, _ = self.wire([
-            module.subprocess.TimeoutExpired('curl', 60), (b'', b'')],
-            clock=[0, 0, 2406, 2406], alive=True)
+            module.subprocess.TimeoutExpired('curl', 30), (b'', b'')],
+            clock=[0, 0, 366, 366], alive=True)
         self.assertIsInstance(failure, module.RetryableUpload)
         process.kill.assert_called_once()
         self.assertEqual(process.communicate.call_count, 2)
