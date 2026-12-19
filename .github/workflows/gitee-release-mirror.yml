@@ -31,7 +31,7 @@ jobs:
   mirror:
     if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       # A release tag may point to an older commit without this workflow/script.
       - uses: actions/checkout@v4
