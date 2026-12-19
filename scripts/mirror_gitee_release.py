@@ -51,6 +51,9 @@ UPLOAD_WORKERS = 2
 LOG_LOCK = threading.Lock()
 UPLOAD_HEARTBEAT_SECONDS = 60
 UPLOAD_ATTEMPTS = 3
+REQUEST_ATTEMPTS = 4
+REQUEST_TIMEOUT_SECONDS = 30
+REQUEST_RETRY_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 # Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
 # errors. Only exception types, never their potentially sensitive text, are logged.
 TRANSPORT_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
@@ -170,15 +173,26 @@ class Mirror:
         if fields is not None:
             data = urllib.parse.urlencode(fields).encode("utf-8")
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-        try:
-            with self.opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
-                return True if response.status == 204 else json.load(response)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404 and not_found_ok:
-                return None
-            raise MirrorError(f"{method} request failed with HTTP {exc.code}") from None
-        except (*TRANSPORT_ERRORS, ValueError) as exc:
-            raise MirrorError(f"{method} request failed: {type(exc).__name__}") from None
+        method = method.upper()
+        retryable = method == "GET" and fields is None
+        attempts = REQUEST_ATTEMPTS if retryable else 1
+        for attempt in range(attempts):
+            try:
+                request = urllib.request.Request(url, data=data, headers=headers, method=method)
+                with self.opener.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                    return True if response.status == 204 else json.load(response)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404 and not_found_ok:
+                    return None
+                if exc.code not in REQUEST_RETRY_STATUS or attempt == attempts - 1:
+                    raise MirrorError(f"{method} request failed with HTTP {exc.code}") from None
+            except TRANSPORT_ERRORS as exc:
+                if attempt == attempts - 1:
+                    raise MirrorError(f"{method} request failed: {type(exc).__name__}") from None
+            except ValueError as exc:
+                raise MirrorError(f"{method} request failed: {type(exc).__name__}") from None
+            time.sleep(2 * (attempt + 1))
+        raise MirrorError(f"{method} request failed")
 
     def github_release(self, tag):
         quoted = urllib.parse.quote(tag, safe="")

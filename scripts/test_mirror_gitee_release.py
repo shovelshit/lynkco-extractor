@@ -73,6 +73,36 @@ class FakeClient:
         Path(path).write_bytes(self.attachments[name] if "gitee.test" in url else self.bytes[name])
 
 
+class RequestRetryTests(unittest.TestCase):
+    def test_get_retries_transport_errors_with_bounded_timeout(self):
+        import io
+        client = module.Mirror("gh-token", "gitee-token")
+        response = io.BytesIO(b'{"ok": true}')
+        response.status = 200
+        errors = [module.urllib.error.URLError("token-must-not-leak") for _ in range(3)]
+        with patch.object(client.opener, "open", side_effect=[*errors, response]) as opened, \
+             patch.object(module.time, "sleep") as sleep:
+            self.assertEqual(client.request("https://gitee.test/api"), {"ok": True})
+        self.assertEqual(opened.call_count, 4)
+        self.assertEqual([call.kwargs["timeout"] for call in opened.call_args_list], [30] * 4)
+        self.assertEqual([call.args[0].get_method() for call in opened.call_args_list], ["GET"] * 4)
+        self.assertEqual([call.args[0].full_url for call in opened.call_args_list], ["https://gitee.test/api"] * 4)
+        self.assertEqual([call.args[0].headers.get("Authorization") for call in opened.call_args_list], [None] * 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4, 6])
+
+    def test_non_idempotent_post_does_not_retry_transport_error(self):
+        import urllib.error
+        client = module.Mirror("gh-token", "gitee-token")
+        secret = "token-must-not-leak"
+        with patch.object(client.opener, "open", side_effect=urllib.error.URLError(secret)) as opened, \
+             patch.object(module.time, "sleep") as sleep:
+            with self.assertRaisesRegex(module.MirrorError, "POST request failed: URLError") as raised:
+                client.request("https://gitee.test/api", method="POST", fields={"access_token": secret})
+        self.assertEqual(opened.call_count, 1)
+        sleep.assert_not_called()
+        self.assertNotIn(secret, str(raised.exception))
+
+
 class BetaTests(unittest.TestCase):
     def beta_client(self):
         client = FakeClient()
