@@ -96,8 +96,7 @@ class BetaTests(unittest.TestCase):
         client.download = checked
         with patch.object(module, 'Mirror', return_value=client):
             module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
-        self.assertEqual(set(final), module.EXPECTED)
-        self.assertEqual(len(final), 8)
+        self.assertEqual(final, [])
         self.assertEqual(client.uploads, 8)
         self.assertEqual(set(client.attachments), module.EXPECTED)
         self.assertTrue(client.gitee['prerelease'])
@@ -147,7 +146,7 @@ class BetaTests(unittest.TestCase):
 class ParallelUploadTests(unittest.TestCase):
     def test_worker_bounds(self):
         with patch.dict(module.os.environ, {}, clear=True):
-            self.assertEqual(module.upload_worker_count(), 9)
+            self.assertEqual(module.upload_worker_count(), 2)
         for value, expected in (("0", 1), ("-9", 1), ("1", 1), ("4", 4), ("6", 6), ("8", 8), ("9", 9), ("10", 9), ("99", 9)):
             with patch.dict(module.os.environ, {"UPLOAD_WORKERS": value}):
                 self.assertEqual(module.upload_worker_count(), expected)
@@ -195,7 +194,7 @@ class ParallelUploadTests(unittest.TestCase):
                 client.publish_stable_manifest = Mock()
                 with patch.object(client, "upload_client", side_effect=new_client), \
                      patch.object(module, "Mirror", return_value=client), \
-                     patch.dict(module.os.environ, {}, clear=True):
+                     patch.dict(module.os.environ, {'UPLOAD_WORKERS': '8'}):
                     if fail:
                         with self.assertRaisesRegex(module.MirrorError, "Parallel asset uploads failed"):
                             module.mirror_targets("fixture", "fixture", client.tag, TEST_TARGETS[:1])
@@ -209,7 +208,7 @@ class ParallelUploadTests(unittest.TestCase):
                 self.assertEqual(set(started), module.EXPECTED)
                 self.assertEqual(set(finished), module.EXPECTED)
                 self.assertEqual(len(set(check_dirs)), 8)
-                self.assertEqual(len({id(worker) for worker in clients}), 16 if fail else 24)
+                self.assertEqual(len({id(worker) for worker in clients}), 16)
 
 
 class ParallelDownloadTests(unittest.TestCase):
@@ -222,6 +221,19 @@ class ParallelDownloadTests(unittest.TestCase):
                     if stage != 'source':
                         client.create_release(client.tag, client.source)
                         client.attachments = dict(client.bytes)
+                    if stage == 'final':
+                        lookup = client.gitee_release
+                        calls = [0]
+
+                        def changed_lookup(tag):
+                            result = lookup(tag)
+                            calls[0] += 1
+                            if calls[0] > 1:
+                                for asset in result['assets']:
+                                    asset['id'] += 1000
+                            return result
+
+                        client.gitee_release = changed_lookup
                     barrier = threading.Barrier(len(module.EXPECTED), timeout=5)
                     lock = threading.Lock()
                     started, finished, workers = [], [], []
@@ -261,7 +273,7 @@ class ParallelDownloadTests(unittest.TestCase):
                     client.publish_stable_manifest = Mock()
                     with patch.object(module, 'Mirror', return_value=client), \
                          patch.object(module.time, 'sleep'), \
-                         patch.dict(module.os.environ, {}, clear=True):
+                         patch.dict(module.os.environ, {'UPLOAD_WORKERS': '8'}):
                         if fail:
                             with self.assertRaises(module.MirrorError):
                                 module.mirror_targets('fixture', 'fixture', client.tag, module.DEFAULT_TARGETS)
@@ -664,11 +676,10 @@ class TransportInterruptionTests(unittest.TestCase):
             self.assertEqual(first.attachments[name], first.bytes[name])
             self.assertEqual(len(raws), 2)
         else:
-            self.assertIsNotNone(failure)
-            self.assertIn('previous bytes restored', str(failure))
-            self.assertEqual(attempts, [first.bytes[name], b'old'])
-            self.assertEqual(first.attachments[name], b'old')
-            self.assertEqual(raws, [])
+            self.assertIsNone(failure)
+            self.assertEqual(attempts, [first.bytes[name], first.bytes[name]])
+            self.assertEqual(first.attachments[name], first.bytes[name])
+            self.assertEqual(len(raws), 2)
         # With transport restored, all outcomes converge safely on rerun.
         first.upload = upload
         first.gitee_release = lookup
@@ -677,13 +688,13 @@ class TransportInterruptionTests(unittest.TestCase):
             module.mirror_targets(secret, secret, first.tag, TEST_TARGETS,
                                   replace_existing=True)
         self.assertEqual(first.attachments, first.bytes)
-        self.assertEqual(first.uploads, 1 if accepted or unknown else 2)
+        self.assertEqual(first.uploads, 1)
         self.assertNotIn(secret, output.getvalue())
 
     def test_interrupted_response_after_acceptance_does_not_repeat_or_restore(self):
         self.interrupted_replacement(accepted=True)
 
-    def test_interrupted_response_without_acceptance_restores_and_blocks_raw(self):
+    def test_interrupted_response_without_acceptance_retries_new_bytes(self):
         self.interrupted_replacement(accepted=False)
 
     def test_interrupted_response_with_unknown_state_never_blindly_writes(self):
@@ -785,9 +796,9 @@ class BoundedUploadTests(unittest.TestCase):
             self.assertNotIn(secret, str(args))
             self.assertNotIn(secret, output.getvalue() + str(failure))
             self.assertIn('--connect-timeout', args)
-            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 2400)
-            self.assertGreater(module.UPLOAD_WATCHDOG_SECONDS, 2400)
-            for flag, value in (('--max-time', '2400'), ('--speed-limit', '1024'), ('--speed-time', '90')):
+            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 180)
+            self.assertEqual(module.UPLOAD_WATCHDOG_SECONDS, 185)
+            for flag, value in (('--max-time', '180'), ('--speed-limit', '51200'), ('--speed-time', '30')):
                 self.assertEqual(args[args.index(flag) + 1], value)
             self.assertIn('--http1.1', args)
             self.assertIn('Expect:', args)

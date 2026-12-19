@@ -45,12 +45,12 @@ MANAGED = EXPECTED | {WINDOWS_MSI, WINDOWS_USER_ZIP}
 TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-beta\.[1-9][0-9]*)?\Z")
 MAX_BYTES = 200 * 1024 * 1024
 UPLOAD_CONNECT_SECONDS = 30
-UPLOAD_TOTAL_SECONDS = 2400
+UPLOAD_TOTAL_SECONDS = 180
 UPLOAD_WATCHDOG_SECONDS = UPLOAD_TOTAL_SECONDS + 5
-UPLOAD_WORKERS = 9
+UPLOAD_WORKERS = 2
 LOG_LOCK = threading.Lock()
 UPLOAD_HEARTBEAT_SECONDS = 60
-UPLOAD_ATTEMPTS = 5
+UPLOAD_ATTEMPTS = 3
 # Includes response-read failures such as IncompleteRead, BadStatusLine and SSL
 # errors. Only exception types, never their potentially sensitive text, are logged.
 TRANSPORT_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
@@ -328,7 +328,7 @@ class Mirror:
                    '--http1.1', '--header', 'Expect:', '--progress-bar',
                    '--connect-timeout', str(UPLOAD_CONNECT_SECONDS),
                    '--max-time', str(UPLOAD_TOTAL_SECONDS),
-                   '--speed-limit', '1024', '--speed-time', '90', '--config', '-',
+                   '--speed-limit', '51200', '--speed-time', '30', '--config', '-',
                    '--form', f'file=@"{Path(path).resolve()}";filename="{name}"',
                    '--header', 'Accept: application/json',
                    '--user-agent', 'lynkco-release-mirror/2',
@@ -500,13 +500,15 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
         download_gitee(client, existing, checked, name)
         if sha256(checked) != digest:
             raise MirrorError(f"Existing Gitee attachment has different bytes: {name}")
-        return True
+        asset = next(asset for asset in release["assets"] if asset.get("name") == name)
+        return asset.get("id"), existing, digest
 
     for attempt in range(UPLOAD_ATTEMPTS):
         # A restart or a lost response may already have committed these bytes.
-        if reconcile():
+        verified = reconcile()
+        if verified:
             log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
-            return
+            return verified
         interrupted = None
         try:
             client.current_upload_attempt = attempt + 1
@@ -515,9 +517,10 @@ def upload_with_retry(client, tag, release_id, name, path, digest, retry_missing
             interrupted = err
             log(f"Asset {name}: interrupted ({err}); checking Gitee", flush=True)
         # Even HTTP 2xx does not establish persistence or correct bytes.
-        if reconcile():
+        verified = reconcile()
+        if verified:
             log(f"Asset {name}: verified SHA256={digest}", flush=True)
-            return
+            return verified
         if not retry_missing or attempt == UPLOAD_ATTEMPTS - 1:
             raise MirrorError(f"Gitee upload remained incomplete: {name} ({interrupted or 'not visible after response'})")
         delay = 3 * (attempt + 1)
@@ -590,8 +593,7 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
     attachments = release_attachments(current, tag)
     url = attachments.get(name)
     if not url:
-        upload_with_retry(client, tag, release_id, name, path, digest)
-        return
+        return upload_with_retry(client, tag, release_id, name, path, digest)
     asset = next(asset for asset in current["assets"] if asset.get("name") == name)
     if (preflight is not None and preflight[0] is not None and
             (asset.get("id"), url) == preflight[:2] and Path(preflight[2]).is_file()):
@@ -601,15 +603,15 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
         download_gitee(client, url, backup, name)
         old_digest = sha256(backup)
     if old_digest == digest:
-        return
+        return asset.get("id"), url, digest
     try:
         client.delete_attachment(release_id, asset.get("id"))
         remaining = client.gitee_release(tag)
         if not remaining or remaining.get("id") != release_id or name in release_attachments(remaining, tag):
             raise MirrorError(f"Gitee deletion not confirmed: {name}")
-        # After deletion, an interrupted upload must be reconciled first. If
-        # actually missing, restore old bytes rather than repeatedly writing new.
-        upload_with_retry(client, tag, release_id, name, path, digest, retry_missing=False)
+        # Reconcile each attempt before retrying the new bytes. Only recover
+        # the previous attachment if the replacement cannot be completed.
+        return upload_with_retry(client, tag, release_id, name, path, digest)
     except MirrorError as failure:
         # A lost response can mean success. Never delete a newly observed asset.
         try:
@@ -621,7 +623,8 @@ def replace_attachment(client, tag, release_id, name, path, digest, backup, pref
                 checked = path.with_suffix(path.suffix + ".recovery-check")
                 download_gitee(client, url, checked, name)
                 if sha256(checked) == digest:
-                    return
+                    recovered = next(asset for asset in remaining["assets"] if asset.get("name") == name)
+                    return recovered.get("id"), url, digest
                 if sha256(checked) != old_digest:
                     raise MirrorError("Unexpected attachment bytes; refusing recovery overwrite")
             else:
@@ -675,7 +678,10 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
             if old_digest == assets[name][1]:
                 log(f"Asset {name}: skip (remote SHA256 matches)", flush=True)
         parallel_assets(attachments, upload_workers, check_existing, "preflight downloads")
-        conflicts = sorted(name for name in attachments if preflight[name][3] != assets[name][1])
+        verified = {name: (asset_id, url, digest)
+                    for name, (asset_id, url, _, digest) in preflight.items()
+                    if digest == assets[name][1]}
+        conflicts = sorted(name for name in attachments if name not in verified)
         log(f"Plan {tag}: skip {len(attachments) - len(conflicts)}, "
               f"add {len(expected - attachments.keys())}, replace {len(conflicts)}", flush=True)
         if conflicts and not replace_existing:
@@ -693,7 +699,8 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         release_id = destination["id"]
         if retired:
             remove_retired_attachments(client, tag, release_id)
-        pending = sorted(set(conflicts) | (expected - attachments.keys()))
+        pending = sorted(set(conflicts) | (expected - attachments.keys()),
+                         key=lambda name: (paths[name].stat().st_size, name))
         failures = []
 
         def upload_asset(name):
@@ -705,10 +712,9 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
                 if name in conflicts:
                     log(f"Asset {name}: replacing conflicting attachment")
                     ensure_source_unchanged(worker, tag, source)
-                    replace_attachment(worker, tag, release_id, name, path, assets[name][1],
-                                       Path(asset_directory) / (name + ".backup"), preflight[name])
-                else:
-                    upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
+                    return replace_attachment(worker, tag, release_id, name, path, assets[name][1],
+                                              Path(asset_directory) / (name + ".backup"), preflight[name])
+                return upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
 
         log(f"Parallel uploads: {len(pending)} assets, workers={upload_workers}")
         with concurrent.futures.ThreadPoolExecutor(max_workers=upload_workers) as executor:
@@ -716,7 +722,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
             for future in concurrent.futures.as_completed(futures):
                 name = futures[future]
                 try:
-                    future.result()
+                    verified[name] = future.result()
                 except Exception as error:
                     # Unknown exceptions may carry request/credential details.
                     detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
@@ -732,6 +738,14 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
         if set(attachments) != expected:
             raise MirrorError("Gitee release attachment list is incomplete")
         def verify_final(name):
+            asset = next(asset for asset in destination["assets"] if asset.get("name") == name)
+            recorded = verified.get(name)
+            asset_id = asset.get("id")
+            if (recorded and isinstance(asset_id, int) and not isinstance(asset_id, bool) and asset_id > 0
+                    and (asset_id, attachments[name], assets[name][1]) == recorded
+                    and urllib.parse.urlsplit(attachments[name]).scheme == "https"):
+                log(f"Asset {name}: final SHA256 verified from current attachment record={recorded[2]}", flush=True)
+                return
             worker = client.upload_client()
             checked = Path(directory) / (name + ".verified")
             log(f"Asset {name}: final SHA256 verification", flush=True)

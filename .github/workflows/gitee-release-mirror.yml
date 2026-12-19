@@ -31,7 +31,7 @@ jobs:
   mirror:
     if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 25
     steps:
       # A release tag may point to an older commit without this workflow/script.
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
       - name: Verify and mirror release assets
         env:
           PYTHONUNBUFFERED: '1'
-          # Script defaults: 9 upload workers (all assets), 60-second progress logs.
+          # Script defaults: 2 upload workers, 60-second progress logs; override UPLOAD_WORKERS (1-9) when needed.
           GITEE_MIRROR_TARGETS: shovelshit/lynkco-extractor
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           REPLACE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_existing || false }}
