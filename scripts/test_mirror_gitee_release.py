@@ -826,9 +826,9 @@ class BoundedUploadTests(unittest.TestCase):
             self.assertNotIn(secret, str(args))
             self.assertNotIn(secret, output.getvalue() + str(failure))
             self.assertIn('--connect-timeout', args)
-            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 360)
-            self.assertEqual(module.UPLOAD_WATCHDOG_SECONDS, 365)
-            for flag, value in (('--max-time', '360'), ('--speed-limit', '10240'), ('--speed-time', '90')):
+            self.assertEqual(module.UPLOAD_TOTAL_SECONDS, 3600)
+            self.assertEqual(module.UPLOAD_WATCHDOG_SECONDS, 3605)
+            for flag, value in (('--max-time', '3600'), ('--speed-limit', '5120'), ('--speed-time', '120')):
                 self.assertEqual(args[args.index(flag) + 1], value)
             self.assertIn('--http1.1', args)
             self.assertIn('Expect:', args)
@@ -867,7 +867,7 @@ class BoundedUploadTests(unittest.TestCase):
         process.kill.assert_not_called()
         failure, process, _ = self.wire([
             module.subprocess.TimeoutExpired('curl', 30), (b'', b'')],
-            clock=[0, 0, 366, 366], alive=True)
+            clock=[0, 0, 3606, 3606], alive=True)
         self.assertIsInstance(failure, module.RetryableUpload)
         process.kill.assert_called_once()
         self.assertEqual(process.communicate.call_count, 2)
