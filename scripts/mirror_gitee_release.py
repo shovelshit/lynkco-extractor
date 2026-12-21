@@ -48,6 +48,9 @@ UPLOAD_CONNECT_SECONDS = 30
 UPLOAD_TOTAL_SECONDS = 3600
 UPLOAD_WATCHDOG_SECONDS = UPLOAD_TOTAL_SECONDS + 5
 UPLOAD_WORKERS = 2
+SOURCE_PROXY = "https://gh-proxy.com/"
+DRILL_TAG = "v0.3.17-mirror-drill"
+MANIFEST = "lynkco-update.json"
 LOG_LOCK = threading.Lock()
 UPLOAD_HEARTBEAT_SECONDS = 30
 UPLOAD_ATTEMPTS = 3
@@ -106,7 +109,17 @@ class RetryableUpload(MirrorError):
     pass
 
 
+def is_drill(tag):
+    return tag == DRILL_TAG and os.environ.get("MIRROR_DRILL") == "true"
+
+
+def prerelease_tag(tag):
+    return "-beta." in tag or is_drill(tag)
+
+
 def expected_assets(tag):
+    if is_drill(tag):
+        return (EXPECTED - {WINDOWS_EXE}) | {WINDOWS_MSI}
     if not isinstance(tag, str) or not TAG.fullmatch(tag):
         raise MirrorError("Only canonical vX.Y.Z or vX.Y.Z-beta.N tags are supported")
     version = tuple(map(int, tag[1:].split("-beta.", 1)[0].split(".")))
@@ -201,7 +214,7 @@ class Mirror:
 
     def publish_stable_manifest(self, tag, prepared, dry_run=False):
         source, paths, assets = prepared
-        if "-beta." in tag or source.get("prerelease") is not False:
+        if prerelease_tag(tag) or source.get("prerelease") is not False:
             raise MirrorError("Prerelease cannot publish master/lynkco-update.json")
         # Never download a new, potentially changed manifest after release verification.
         ensure_source_unchanged(self, tag, source)
@@ -571,13 +584,35 @@ def parallel_assets(names, workers, operation, stage):
         raise MirrorError(f"Parallel {stage} failed: " + "; ".join(sorted(failures)))
 
 
+def download_source_asset(client, url, path, digest, name):
+    """Try the fixed public proxy, then GitHub directly; trust only GitHub's digest."""
+    for candidate in (SOURCE_PROXY + url, url):
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                ["curl", "--disable", "--proto", "=https", "--proto-redir", "=https",
+                 "--location", "--fail", "--silent", "--show-error", "--connect-timeout", "15",
+                 "--max-time", "120", "--max-filesize", str(MAX_BYTES),
+                 "--output", str(path), candidate],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=125)
+            if result.returncode == 0 and path.is_file() and path.stat().st_size <= MAX_BYTES and sha256(path) == digest:
+                log(f"Source transfer {name}: bytes={path.stat().st_size} elapsed={time.monotonic()-started:.3f}s")
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        log(f"Source transfer {name}: failed or checksum mismatched; trying next route")
+        path.unlink(missing_ok=True)
+    raise MirrorError(f"GitHub download failed or checksum mismatched: {name}")
+
+
 def prepare_source(client, tag, directory, upload_workers=None):
     upload_workers = upload_worker_count() if upload_workers is None else upload_workers
-    if not TAG.fullmatch(tag):
+    if not TAG.fullmatch(tag) and not is_drill(tag):
         raise MirrorError("Only canonical vX.Y.Z or vX.Y.Z-beta.N tags are supported")
     source = client.github_release(tag)
     if (not source or source.get("tag_name") != tag or source.get("draft") is not False
-            or source.get("prerelease") is not ("-beta." in tag)):
+            or source.get("prerelease") is not prerelease_tag(tag)):
         raise MirrorError("GitHub published release tag/prerelease status mismatch or draft")
     assets = github_assets(source)
     paths = {name: Path(directory) / name for name in assets}
@@ -585,7 +620,10 @@ def prepare_source(client, tag, directory, upload_workers=None):
         worker = client.upload_client()
         url, digest = assets[name]
         log(f"Source asset {name}: downloading", flush=True)
-        worker.download(url, paths[name])
+        if os.environ.get("GITHUB_ASSET_PROXY") == "true":
+            download_source_asset(worker, url, paths[name], digest, name)
+        else:
+            worker.download(url, paths[name])
         if sha256(paths[name]) != digest:
             raise MirrorError(f"GitHub SHA256 metadata mismatch: {name}")
         log(f"Source asset {name}: verified SHA256={digest}", flush=True)
@@ -665,7 +703,7 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
     with tempfile.TemporaryDirectory(prefix="lynkco-mirror-") as directory:
         source, paths, assets = prepared or prepare_source(client, tag, directory, upload_workers)
         expected = expected_assets(tag)
-        beta = "-beta." in tag
+        beta = prerelease_tag(tag)
         destination = client.gitee_release(tag)
         if beta and destination and destination.get("prerelease") is not True:
             raise MirrorError("Beta Gitee release must remain prerelease; refusing writes")
@@ -730,21 +768,26 @@ def mirror(client, tag, replace_existing=False, dry_run=False, prepared=None):
                                               Path(asset_directory) / (name + ".backup"), preflight[name])
                 return upload_with_retry(worker, tag, release_id, name, path, assets[name][1])
 
-        log(f"Parallel uploads: {len(pending)} assets, workers={upload_workers}")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=upload_workers) as executor:
-            futures = {executor.submit(upload_asset, name): name for name in pending}
-            for future in concurrent.futures.as_completed(futures):
-                name = futures[future]
-                try:
-                    verified[name] = future.result()
-                except Exception as error:
-                    # Unknown exceptions may carry request/credential details.
-                    detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
-                    failures.append(f"{name}: {detail}")
-                    log(f"Asset {name}: FAILED ({detail})")
-        # Executor has joined every worker before promotion or raw publication.
-        if failures:
-            raise MirrorError("Parallel asset uploads failed: " + "; ".join(sorted(failures)))
+        def upload_group(names):
+            log(f"Parallel uploads: {len(names)} assets, workers={upload_workers}")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=upload_workers) as executor:
+                futures = {executor.submit(upload_asset, name): name for name in names}
+                for future in concurrent.futures.as_completed(futures):
+                    name = futures[future]
+                    try:
+                        verified[name] = future.result()
+                    except Exception as error:
+                        detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
+                        failures.append(f"{name}: {detail}")
+                        log(f"Asset {name}: FAILED ({detail})")
+            if failures:
+                raise MirrorError("Parallel asset uploads failed: " + "; ".join(sorted(failures)))
+
+        # All other attachments have been checked before the manifest is written.
+        upload_group([name for name in pending if name != MANIFEST])
+        if MANIFEST in pending:
+            ensure_source_unchanged(client, tag, source)
+            upload_group([MANIFEST])
         destination = client.gitee_release(tag)
         if not destination or destination.get("id") != release_id:
             raise MirrorError("Gitee release disappeared after upload")
@@ -820,7 +863,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
             verified_clients.append((label, client))
             log(f"{'Preflight' if dry_run else 'Verified'} Gitee release {label} {tag} (id {release_id})", flush=True)
         # Do not advance a raw feed if any release failed verification.
-        if "-beta." in tag:
+        if prerelease_tag(tag):
             log(f"Skip stable manifest for Beta {tag}: master/lynkco-update.json must remain unchanged", flush=True)
         elif not failures or dry_run:
             for label, client in verified_clients:
@@ -843,9 +886,9 @@ def env_flag(name):
 def main():
     tag = os.environ.get("RELEASE_TAG", "")
     github_token = os.environ.get("GH_TOKEN", "")
-    gitee_token = os.environ.get("GITEE_MIRROR_TOKEN", "")
-    if not github_token or not gitee_token:
-        raise MirrorError("GH_TOKEN and GITEE_MIRROR_TOKEN are required")
+    gitee_token = os.environ.get("MIRROR_RELEASE_TOKEN") or os.environ.get("GITEE_MIRROR_TOKEN", "")
+    if not gitee_token:
+        raise MirrorError("A Gitee mirror token is required")
     targets = parse_targets(os.environ.get("GITEE_MIRROR_TARGETS"))
     mirror_targets(github_token, gitee_token, tag, targets,
                    env_flag("REPLACE_EXISTING"), env_flag("DRY_RUN"))

@@ -192,7 +192,7 @@ class ParallelUploadTests(unittest.TestCase):
         for fail in (False, True):
             with self.subTest(fail=fail):
                 client = FakeClient()
-                barrier = threading.Barrier(len(module.EXPECTED), timeout=5)
+                barrier = threading.Barrier(len(module.EXPECTED)-1, timeout=5)
                 lock = threading.Lock()
                 started, finished, clients, check_dirs = [], [], [], []
                 failed_name = sorted(module.EXPECTED)[0]
@@ -202,7 +202,10 @@ class ParallelUploadTests(unittest.TestCase):
                     with lock:
                         started.append(name)
                         check_dirs.append(path.parent)
-                    barrier.wait()
+                    if name != module.MANIFEST:
+                        barrier.wait()
+                    else:
+                        self.assertEqual(set(finished), module.EXPECTED - {module.MANIFEST})
                     try:
                         if fail and name == failed_name:
                             raise module.MirrorError("synthetic upload failure")
@@ -235,10 +238,11 @@ class ParallelUploadTests(unittest.TestCase):
                         module.mirror_targets("fixture", "fixture", client.tag, TEST_TARGETS[:1])
                         self.assertEqual(client.promotions, 1)
                         client.publish_stable_manifest.assert_called_once()
-                self.assertEqual(set(started), module.EXPECTED)
-                self.assertEqual(set(finished), module.EXPECTED)
-                self.assertEqual(len(set(check_dirs)), 8)
-                self.assertEqual(len({id(worker) for worker in clients}), 16)
+                expected = module.EXPECTED - {module.MANIFEST} if fail else module.EXPECTED
+                self.assertEqual(set(started), expected)
+                self.assertEqual(set(finished), expected)
+                self.assertEqual(len(set(check_dirs)), len(expected))
+                self.assertEqual(len({id(worker) for worker in clients}), 8 + len(expected))
 
 
 class ParallelDownloadTests(unittest.TestCase):
