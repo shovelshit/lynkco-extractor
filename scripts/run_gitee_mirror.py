@@ -54,6 +54,10 @@ def main():
         result["releases"] = mirror_targets("", token, tag, (("shovelshit","lynkco-extractor"),),
                                            job["replace_existing"], job["dry_run"])
         result["status"] = "success"
+    except BaseException as error:
+        detail = str(error) if isinstance(error, MirrorError) else type(error).__name__
+        result["error"] = detail[:500]
+        raise
     finally:
         result["elapsed_s"] = round(time.monotonic()-started,3)
         result["build_id"] = os.environ.get("AGILE_PIPELINE_BUILD_ID","")
