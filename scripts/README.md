@@ -8,19 +8,30 @@ Only the eight exact names in `EXPECTED` are managed. The retired `lynkco-gui-wi
 
 ## Credentials and triggering
 
-The existing repository Actions secret `GITEE_MIRROR_TOKEN` is already referenced
-as `${{ secrets.GITEE_MIRROR_TOKEN }}` by `.github/workflows/gitee-release-mirror.yml`.
-Do not put its value in workflow files, inputs, shell commands, logs or artifacts.
-`GH_TOKEN` comes from `${{ github.token }}` with `contents: read`. This change does
-not read, export or rotate the Gitee secret. The token needs write permissions for
-this Gitee repository (including organization permissions).
+GitHub Actions keeps the existing repository secret `GITEE_MIRROR_TOKEN` to
+submit a small commit through Gitee's Contents API. It creates or updates only
+the dedicated `gitee-mirror-trigger` branch and waits for a result matching the
+GitHub run ID. The branch contains the generated `.workflow/release-mirror.yml`,
+the runner scripts, `mirror-job.json` and `mirror-result.json`.
+Gitee Go receives the push event, runs the mirror on its domestic runner, and
+imports the repository's encrypted common variable `MIRROR_RELEASE_TOKEN`
+through `ref_variable`. Gitee reserves the `GITEE_` prefix for system variables.
+Only the mirror-job submission commit can execute the mirror. Setup and result
+commits are no-ops. The Actions job remains active until the matching Gitee
+result succeeds, fails, or reaches its deadline.
+
+GitHub Release assets are public. The Gitee runner tries the fixed HTTPS
+`gh-proxy.com` download route and falls back to the direct GitHub release URL.
+Every file must match GitHub's SHA256 metadata and the release checksum list;
+no authorization header or token is sent to the asset proxy. Keep both Gitee
+tokens in their respective encrypted secret stores.
 
 For a **new version**, first finish uploading all eight GitHub assets, including
 `lynkco-update.json` and `SHA256SUMS.txt`, to a draft release; then publish it as a
 stable release. The `release: published` event automatically mirrors it. A missing,
 extra, uploading, malformed or checksum-invalid asset blocks all Gitee writes.
 Uploading after publishing does not trigger another automatic mirror; use manual
-dispatch once the GitHub release is complete. Prereleases/drafts are not mirrored.
+dispatch once the GitHub release is complete. Drafts are rejected. Canonical beta prereleases remain prereleases.
 
 For a **same-version replacement**, first finish replacing the canonical GitHub
 release assets and update the checksum file to match. Keep the same stable tag.
@@ -44,8 +55,8 @@ without deleting/recreating the release or changing its stable status.
 
 ## Integrity, replacement and recovery
 
-The target uses one locally downloaded GitHub snapshot: eight GitHub SHA256
-metadata digests plus the exact eight-entry `SHA256SUMS.txt` are verified before
+The target uses one runner-local downloaded GitHub snapshot: eight GitHub SHA256
+metadata digests plus the exact seven-entry `SHA256SUMS.txt` are verified before
 writes. The script rechecks source asset identity (including IDs and timestamps)
 after download, before changes, and before promotion/feed updates. An in-progress
 or changed source aborts; finish GitHub uploads and rerun. Download counters alone
@@ -86,8 +97,10 @@ than another new-file attempt. Unknown remote state stops writes and fails the r
 without deleting or blindly overwriting anything. A failed release stage never
 advances the raw feed; rerun after the transport is healthy to finish repair.
 
-Each target's eight final attachments are freshly enumerated and fully downloaded
-and hashed before promotion. Only after release verification passes does the
+Seven non-manifest attachments are downloaded and hashed on Gitee before the
+manifest attachment is uploaded. The manifest is uploaded last and read back.
+Each target's eight final attachments are re-enumerated before promotion, and
+the runner reuses a prior SHA256 check only if attachment ID and URL still match. Only after release verification passes does the
 script attempt the root `lynkco-update.json` feed, using the same verified
 manifest bytes. It checks GitHub latest before writing, uses Gitee contents SHA
 for updates, and verifies public raw bytes even when contents already match.
@@ -96,7 +109,7 @@ replacing the latest feed. Raw caching is retried boundedly; a mismatch fails th
 run and must not be called success. A feed failure is repaired by rerunning;
 matching releases/feeds do not need reuploading.
 
-The workflow retains one global concurrency group for **all tags and targets**,
+The GitHub trigger workflow retains one global concurrency group for **all tags and targets**,
 with `cancel-in-progress: false`. Do not cancel a run during replacement; do not
 run this script or mutate the targets concurrently outside this workflow. GitHub
 may coalesce pending runs; explicitly redispatch any superseded repair that is
