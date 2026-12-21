@@ -586,23 +586,29 @@ def parallel_assets(names, workers, operation, stage):
 
 def download_source_asset(url, path, digest, name):
     """Try the fixed public proxy, then GitHub directly; trust only GitHub's digest."""
-    for candidate in (SOURCE_PROXY + url, url):
-        started = time.monotonic()
-        try:
-            result = subprocess.run(
-                ["curl", "--disable", "--proto", "=https", "--proto-redir", "=https",
-                 "--location", "--fail", "--silent", "--show-error", "--connect-timeout", "15",
-                 "--max-time", "120", "--max-filesize", str(MAX_BYTES),
-                 "--output", str(path), candidate],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=125)
-            if result.returncode == 0 and path.is_file() and path.stat().st_size <= MAX_BYTES and sha256(path) == digest:
-                log(f"Source transfer {name}: bytes={path.stat().st_size} elapsed={time.monotonic()-started:.3f}s")
-                return
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        log(f"Source transfer {name}: failed or checksum mismatched; trying next route")
-        path.unlink(missing_ok=True)
+    proxy = SOURCE_PROXY + url
+    for round_index in range(3):
+        # Later rounds rotate the route order: a proxy that truncates large
+        # files should not also consume the direct attempt's bandwidth window.
+        candidates = (proxy, url) if round_index % 2 == 0 else (url, proxy)
+        for candidate in candidates:
+            started = time.monotonic()
+            try:
+                result = subprocess.run(
+                    ["curl", "--disable", "--proto", "=https", "--proto-redir", "=https",
+                     "--location", "--fail", "--silent", "--show-error", "--connect-timeout", "15",
+                     "--max-time", "300", "--max-filesize", str(MAX_BYTES),
+                     "--output", str(path), candidate],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=305)
+                if result.returncode == 0 and path.is_file() and path.stat().st_size <= MAX_BYTES and sha256(path) == digest:
+                    log(f"Source transfer {name}: bytes={path.stat().st_size} elapsed={time.monotonic()-started:.3f}s")
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            route = "proxy" if candidate != url else "direct"
+            log(f"Source transfer {name}: attempt {round_index + 1} failed on {route}; trying next route")
+            path.unlink(missing_ok=True)
     raise MirrorError(f"GitHub download failed or checksum mismatched: {name}")
 
 
