@@ -6,16 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Canonical release tag (vX.Y.Z or vX.Y.Z-beta.N)
+        description: Canonical published release tag
         required: true
         type: string
       replace_existing:
-        description: Replace only conflicting managed attachments (review GitHub assets first)
+        description: Replace only conflicting managed attachments
         required: true
         default: false
         type: boolean
       dry_run:
-        description: Read-only verification and change plan, no Gitee writes
+        description: Read-only verification and change plan
         required: true
         default: true
         type: boolean
@@ -29,30 +29,25 @@ concurrency:
 
 jobs:
   mirror:
-    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.draft }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && github.event.release.tag_name != 'v0.3.17-mirror-drill') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 50
     steps:
-      # A release tag may point to an older commit without this workflow/script.
       - uses: actions/checkout@v4
         with:
-          ref: master
+          # Manual dispatch uses the selected ref. Published releases use master
+          # so historical tags do not pin an obsolete mirror implementation.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || 'master' }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify and mirror release assets
+      - name: Submit and wait for Gitee Go mirror
         env:
           PYTHONUNBUFFERED: '1'
-          # Script defaults: 2 upload workers, 30-second progress logs; override UPLOAD_WORKERS (1-9) when needed.
-          GITEE_MIRROR_TARGETS: shovelshit/lynkco-extractor
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
           REPLACE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_existing || false }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
-          GH_TOKEN: ${{ github.token }}
+          MIRROR_DRILL: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == 'v0.3.17-mirror-drill' }}
           GITEE_MIRROR_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
-        # curl is provided by ubuntu-latest; fail explicitly if unavailable.
-        # Keep the original nonzero exit status; never pipe through a log filter.
-        run: |
-          command -v curl
-          python3 -u scripts/mirror_gitee_release.py
+        run: python3 -u scripts/trigger_gitee_go.py

@@ -114,7 +114,7 @@ def is_drill(tag):
 
 
 def prerelease_tag(tag):
-    return "-beta." in tag or is_drill(tag)
+    return isinstance(tag, str) and ("-beta." in tag or is_drill(tag))
 
 
 def expected_assets(tag):
@@ -584,7 +584,7 @@ def parallel_assets(names, workers, operation, stage):
         raise MirrorError(f"Parallel {stage} failed: " + "; ".join(sorted(failures)))
 
 
-def download_source_asset(client, url, path, digest, name):
+def download_source_asset(url, path, digest, name):
     """Try the fixed public proxy, then GitHub directly; trust only GitHub's digest."""
     for candidate in (SOURCE_PROXY + url, url):
         started = time.monotonic()
@@ -621,7 +621,7 @@ def prepare_source(client, tag, directory, upload_workers=None):
         url, digest = assets[name]
         log(f"Source asset {name}: downloading", flush=True)
         if os.environ.get("GITHUB_ASSET_PROXY") == "true":
-            download_source_asset(worker, url, paths[name], digest, name)
+            download_source_asset(url, paths[name], digest, name)
         else:
             worker.download(url, paths[name])
         if sha256(paths[name]) != digest:
@@ -841,6 +841,7 @@ def parse_targets(value=None):
 
 
 def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=False, dry_run=False):
+    started = time.monotonic()
     failures = []
     results = []
     with tempfile.TemporaryDirectory(prefix="lynkco-source-") as directory:
@@ -873,6 +874,7 @@ def mirror_targets(github_token, gitee_token, tag, targets, replace_existing=Fal
                     failures.append(f"{label}: {error}")
     if failures:
         raise MirrorError("; ".join(failures))
+    log(f"Mirror complete {tag}: elapsed={time.monotonic()-started:.3f}s")
     return results
 
 

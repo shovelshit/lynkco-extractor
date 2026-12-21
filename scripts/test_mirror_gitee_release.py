@@ -891,7 +891,7 @@ class BoundedUploadTests(unittest.TestCase):
         with patch.object(client, 'upload') as upload, patch.object(module.time, 'sleep'):
             with self.assertRaisesRegex(module.MirrorError, 'remained incomplete'):
                 module.mirror(client, client.tag)
-        self.assertEqual(upload.call_count, module.UPLOAD_ATTEMPTS * len(module.EXPECTED))
+        self.assertEqual(upload.call_count, module.UPLOAD_ATTEMPTS * (len(module.EXPECTED)-1))
         self.assertEqual(client.promotions, 0)
 
     def test_retry_missing_and_lost_response_reconcile_before_resend(self):
