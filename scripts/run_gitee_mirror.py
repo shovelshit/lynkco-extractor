@@ -16,9 +16,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     # Only the commit that introduces mirror-job.json may start a mirror.
     # Runner setup, result publication, and branch maintenance are no-ops.
-    changed = subprocess.check_output(["git", "diff-tree", "--no-commit-id", "--name-only",
-                                       "-r", "HEAD"], cwd=root, text=True).splitlines()
-    if JOB_PATH not in changed:
+    commit_message = subprocess.check_output(["git", "log", "-1", "--format=%s"],
+                                             cwd=root, text=True).strip()
+    if not commit_message.startswith("Submit mirror "):
         print("No newly submitted mirror job", flush=True)
         return
     job = json.loads((root / JOB_PATH).read_text())
@@ -31,6 +31,8 @@ def main():
     run_id = job["run_id"]
     if not re.fullmatch(r"[0-9]+-[0-9]+", run_id):
         raise MirrorError("Invalid mirror request identity")
+    if commit_message != f"Submit mirror {tag} ({run_id})":
+        raise MirrorError("Mirror job does not match the triggering commit")
     branch = DRILL_BRANCH if drill else PRODUCTION_BRANCH
     token = os.environ.get("MIRROR_RELEASE_TOKEN", "")
     if not token:

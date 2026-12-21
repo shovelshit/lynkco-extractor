@@ -33,7 +33,7 @@ displayName: release-mirror
 triggers:
   push:
     branches:
-      only:
+      prefix:
       - {branch}
 stages:
 - name: mirror
